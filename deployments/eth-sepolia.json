@@ -1,0 +1,17 @@
+{
+  "app": "TruthBox",
+  "network": "eth-sepolia",
+  "chainId": 11155111,
+  "contract": "0xE355878B2012eAB766164434a1F77fa7c01A86b7",
+  "deployer": "0x573f08604704227A8b9A6551009Bd39C668Ff8F8",
+  "deployedAt": "2026-05-16T06:05:00.000Z",
+  "smokeTest": {
+    "postId": "1",
+    "createTx": "0x7a46e94e8ea9bf7898afcdba095b9e0f3b412764495f80aba30094fbe24f3496",
+    "supportTx": "0xe7e0ac852910b9d20232552ce1c8c0a32ef734ab9507e63082e4d79e1fe532d7",
+    "relateTx": "0x7e600f233786a19bc19356043e93a680761dd14432b99db84e0bfb2db60296ce",
+    "commentTx": "0x3ddf77149c1e9add1cf1c972eb9de12d502d1c775abef86e94f71f946db03e56",
+    "viewTx": "0x197a84b3cbeb1b58083ee24189f1048d66b41c4bcee44a944cdf3c81792ea9ea",
+    "grantTx": "0x370841bf53bf36655ca0cc4e3b458705cf59f2ebbd284dddd528597da9870edd"
+  }
+}
