@@ -13,7 +13,7 @@ The core idea is simple: the public app feels like a safe anonymous social space
 - Tracks support, relate, view count, encrypted comments, and burn/destroy actions on-chain.
 - Builds support rooms around on-chain posts so trusted people can be granted access.
 - Provides an AI companion and safe-mode emotional insight through `/api/ai/insight`.
-- Shows separate pages for feed, dashboard, support rooms, AI, vault, settings, and roadmap.
+- Shows separate pages for feed, dashboard, support rooms, AI, vault, settings, and updates.
 
 ## How It Works
 
@@ -22,9 +22,10 @@ The core idea is simple: the public app feels like a safe anonymous social space
 3. The app generates AI mood analysis and encrypts the confession payload locally.
 4. The app hashes the content for verification.
 5. The wallet signs a transaction to `createPost` on the TruthBox contract.
-6. CoFHE encrypts the anonymous identity code and mood score before they are stored.
-7. The frontend hydrates recent posts from the contract and merges any local vault copy.
-8. Support, relate, comments, views, burn actions, and support-access grants call the contract.
+6. The app asks the wallet to switch or add Sepolia before any write if the user is on the wrong chain.
+7. CoFHE encrypts the anonymous identity code and mood score before they are stored.
+8. The frontend hydrates recent posts from the contract and merges any local vault copy.
+9. Support, relate, comments, views, burn actions, and support-access grants call the contract.
 
 ## On-Chain Contract Surface
 
@@ -53,6 +54,9 @@ On-chain state includes the encrypted identity handle, encrypted mood handle, pa
 - Deployer: `0x573f08604704227A8b9A6551009Bd39C668Ff8F8`
 - Latest smoke test post: `1`
 - Smoke readback: `views/support/relates = 1/1/1`
+- Latest frontend cleanup: removed the marketing/status hero and numbered roadmap blocks from the visible app.
+- Latest wallet fix: all write actions now run a Sepolia network switch/add guard before sending transactions.
+- Latest AI fix: OpenAI production env is configured, responses are normalized, and the AI page has loading, error, quick-prompt, and latest-signal states.
 
 The final smoke test created a post, supported it, related to it, added an encrypted comment, recorded a view, granted support access, and read the counters back from Sepolia successfully.
 
@@ -98,7 +102,7 @@ corepack pnpm hardhat run scripts/deploy.ts --network eth-sepolia
 4. Open the dashboard to see the on-chain post count and privacy ledger.
 5. Open Rooms to grant a trusted address access.
 6. Add support, relate, reply, view, and burn actions from the UI.
-7. Open the AI page for private insight and safe-mode support.
+7. Open the AI page for the improved private chat, quick prompts, and normalized mood/risk output.
 
 ## Wave 5 - Missing Features And Next Build
 
@@ -106,7 +110,6 @@ These are the next issues and features found during the final app check:
 
 - Add a real event indexer or lightweight backend so posts, comments, support counts, and room activity hydrate from events instead of reading only recent contract IDs in the browser.
 - Hydrate encrypted comments from `commentCount` and `getComment`; today newly posted comments are shown locally, but full historical comment replay should come from chain data.
-- Add wallet network guard and one-click Sepolia switching before writes, so users do not hit confusing wallet errors on the wrong chain.
 - Move encrypted payload storage to IPFS, Filecoin, or Cloudinary-backed encrypted assets; the contract should store durable payload URIs instead of large browser-generated payload strings.
 - Add pagination, search, and category filtering backed by indexed chain data instead of local filtering over the last loaded posts.
 - Prevent duplicate support/relate spam per wallet, or make repeated reactions an intentional weighted signal in the contract.
@@ -117,7 +120,7 @@ These are the next issues and features found during the final app check:
 - Add mobile visual QA snapshots for every page after deployment.
 - Add contract-level size limits for payload URI/preview/comment strings to reduce gas surprises.
 - Add a production monitoring checklist for Vercel status, RPC availability, failed wallet transactions, and AI fallback rate.
-- Add optional OpenAI model/env documentation once a production API key is configured.
+- Add optional OpenAI model selection, usage logging, and rate controls for the production AI route.
 
 ## Verification Log
 
@@ -127,3 +130,4 @@ These are the next issues and features found during the final app check:
 - Sepolia smoke: passing
 - Vercel production deployment: ready
 - Browser route check: `/`, `/dashboard`, `/rooms`, `/ai`, `/vault`, `/roadmap`
+- Frontend cleanup check: removed hero status copy, transaction-flow panel, current-contract card, and numbered roadmap copy
