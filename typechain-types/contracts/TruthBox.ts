@@ -40,6 +40,11 @@ export type InEuint32StructOutput = [
 export interface TruthBoxInterface extends Interface {
   getFunction(
     nameOrSignature:
+      | "MAX_CATEGORY_BYTES"
+      | "MAX_COMMENT_URI_BYTES"
+      | "MAX_PAYLOAD_URI_BYTES"
+      | "MAX_PREVIEW_BYTES"
+      | "MAX_REPORT_URI_BYTES"
       | "addEncryptedComment"
       | "commentCount"
       | "createPost"
@@ -47,11 +52,18 @@ export interface TruthBoxInterface extends Interface {
       | "getComment"
       | "getPost"
       | "grantSupportAccess"
+      | "hasRelated"
+      | "hasReported"
+      | "hasSupportAccess"
+      | "hasSupported"
+      | "hasViewed"
       | "isLive"
       | "ownerOf"
       | "postCount"
       | "recordView"
       | "relateToPost"
+      | "reportCount"
+      | "reportPost"
       | "supportPost"
   ): FunctionFragment;
 
@@ -61,11 +73,32 @@ export interface TruthBoxInterface extends Interface {
       | "PostCreated"
       | "PostDestroyed"
       | "PostRelated"
+      | "PostReported"
       | "PostSupported"
       | "PostViewed"
       | "SupportAccessGranted"
   ): EventFragment;
 
+  encodeFunctionData(
+    functionFragment: "MAX_CATEGORY_BYTES",
+    values?: undefined
+  ): string;
+  encodeFunctionData(
+    functionFragment: "MAX_COMMENT_URI_BYTES",
+    values?: undefined
+  ): string;
+  encodeFunctionData(
+    functionFragment: "MAX_PAYLOAD_URI_BYTES",
+    values?: undefined
+  ): string;
+  encodeFunctionData(
+    functionFragment: "MAX_PREVIEW_BYTES",
+    values?: undefined
+  ): string;
+  encodeFunctionData(
+    functionFragment: "MAX_REPORT_URI_BYTES",
+    values?: undefined
+  ): string;
   encodeFunctionData(
     functionFragment: "addEncryptedComment",
     values: [BigNumberish, string, BytesLike]
@@ -77,6 +110,7 @@ export interface TruthBoxInterface extends Interface {
   encodeFunctionData(
     functionFragment: "createPost",
     values: [
+      string,
       string,
       string,
       BytesLike,
@@ -104,6 +138,26 @@ export interface TruthBoxInterface extends Interface {
     values: [BigNumberish, AddressLike]
   ): string;
   encodeFunctionData(
+    functionFragment: "hasRelated",
+    values: [BigNumberish, AddressLike]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "hasReported",
+    values: [BigNumberish, AddressLike]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "hasSupportAccess",
+    values: [BigNumberish, AddressLike]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "hasSupported",
+    values: [BigNumberish, AddressLike]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "hasViewed",
+    values: [BigNumberish, AddressLike]
+  ): string;
+  encodeFunctionData(
     functionFragment: "isLive",
     values: [BigNumberish]
   ): string;
@@ -121,10 +175,38 @@ export interface TruthBoxInterface extends Interface {
     values: [BigNumberish]
   ): string;
   encodeFunctionData(
+    functionFragment: "reportCount",
+    values: [BigNumberish]
+  ): string;
+  encodeFunctionData(
+    functionFragment: "reportPost",
+    values: [BigNumberish, string]
+  ): string;
+  encodeFunctionData(
     functionFragment: "supportPost",
     values: [BigNumberish]
   ): string;
 
+  decodeFunctionResult(
+    functionFragment: "MAX_CATEGORY_BYTES",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "MAX_COMMENT_URI_BYTES",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "MAX_PAYLOAD_URI_BYTES",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "MAX_PREVIEW_BYTES",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "MAX_REPORT_URI_BYTES",
+    data: BytesLike
+  ): Result;
   decodeFunctionResult(
     functionFragment: "addEncryptedComment",
     data: BytesLike
@@ -144,6 +226,20 @@ export interface TruthBoxInterface extends Interface {
     functionFragment: "grantSupportAccess",
     data: BytesLike
   ): Result;
+  decodeFunctionResult(functionFragment: "hasRelated", data: BytesLike): Result;
+  decodeFunctionResult(
+    functionFragment: "hasReported",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "hasSupportAccess",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(
+    functionFragment: "hasSupported",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(functionFragment: "hasViewed", data: BytesLike): Result;
   decodeFunctionResult(functionFragment: "isLive", data: BytesLike): Result;
   decodeFunctionResult(functionFragment: "ownerOf", data: BytesLike): Result;
   decodeFunctionResult(functionFragment: "postCount", data: BytesLike): Result;
@@ -152,6 +248,11 @@ export interface TruthBoxInterface extends Interface {
     functionFragment: "relateToPost",
     data: BytesLike
   ): Result;
+  decodeFunctionResult(
+    functionFragment: "reportCount",
+    data: BytesLike
+  ): Result;
+  decodeFunctionResult(functionFragment: "reportPost", data: BytesLike): Result;
   decodeFunctionResult(
     functionFragment: "supportPost",
     data: BytesLike
@@ -185,19 +286,22 @@ export namespace PostCreatedEvent {
     postId: BigNumberish,
     owner: AddressLike,
     contentHash: BytesLike,
-    visibility: BigNumberish
+    visibility: BigNumberish,
+    category: string
   ];
   export type OutputTuple = [
     postId: bigint,
     owner: string,
     contentHash: string,
-    visibility: bigint
+    visibility: bigint,
+    category: string
   ];
   export interface OutputObject {
     postId: bigint;
     owner: string;
     contentHash: string;
     visibility: bigint;
+    category: string;
   }
   export type Event = TypedContractEvent<InputTuple, OutputTuple, OutputObject>;
   export type Filter = TypedDeferredTopicFilter<Event>;
@@ -223,6 +327,31 @@ export namespace PostRelatedEvent {
   export interface OutputObject {
     postId: bigint;
     relates: bigint;
+  }
+  export type Event = TypedContractEvent<InputTuple, OutputTuple, OutputObject>;
+  export type Filter = TypedDeferredTopicFilter<Event>;
+  export type Log = TypedEventLog<Event>;
+  export type LogDescription = TypedLogDescription<Event>;
+}
+
+export namespace PostReportedEvent {
+  export type InputTuple = [
+    postId: BigNumberish,
+    reporter: AddressLike,
+    reports: BigNumberish,
+    reasonURI: string
+  ];
+  export type OutputTuple = [
+    postId: bigint,
+    reporter: string,
+    reports: bigint,
+    reasonURI: string
+  ];
+  export interface OutputObject {
+    postId: bigint;
+    reporter: string;
+    reports: bigint;
+    reasonURI: string;
   }
   export type Event = TypedContractEvent<InputTuple, OutputTuple, OutputObject>;
   export type Filter = TypedDeferredTopicFilter<Event>;
@@ -312,8 +441,18 @@ export interface TruthBox extends BaseContract {
     event?: TCEvent
   ): Promise<this>;
 
+  MAX_CATEGORY_BYTES: TypedContractMethod<[], [bigint], "view">;
+
+  MAX_COMMENT_URI_BYTES: TypedContractMethod<[], [bigint], "view">;
+
+  MAX_PAYLOAD_URI_BYTES: TypedContractMethod<[], [bigint], "view">;
+
+  MAX_PREVIEW_BYTES: TypedContractMethod<[], [bigint], "view">;
+
+  MAX_REPORT_URI_BYTES: TypedContractMethod<[], [bigint], "view">;
+
   addEncryptedComment: TypedContractMethod<
-    [postId: BigNumberish, encryptedComment: string, commentHash: BytesLike],
+    [postId: BigNumberish, payloadURI: string, commentHash: BytesLike],
     [bigint],
     "nonpayable"
   >;
@@ -324,6 +463,7 @@ export interface TruthBox extends BaseContract {
     [
       payloadURI: string,
       preview: string,
+      category: string,
       contentHash: BytesLike,
       anonCode: InEuint32Struct,
       moodScore: InEuint32Struct,
@@ -361,6 +501,7 @@ export interface TruthBox extends BaseContract {
         string,
         string,
         string,
+        string,
         bigint,
         bigint,
         bigint,
@@ -374,6 +515,7 @@ export interface TruthBox extends BaseContract {
       ] & {
         payloadURI: string;
         preview: string;
+        category: string;
         contentHash: string;
         visibility: bigint;
         createdAt: bigint;
@@ -396,6 +538,36 @@ export interface TruthBox extends BaseContract {
     "nonpayable"
   >;
 
+  hasRelated: TypedContractMethod<
+    [postId: BigNumberish, relater: AddressLike],
+    [boolean],
+    "view"
+  >;
+
+  hasReported: TypedContractMethod<
+    [postId: BigNumberish, reporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+
+  hasSupportAccess: TypedContractMethod<
+    [postId: BigNumberish, supporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+
+  hasSupported: TypedContractMethod<
+    [postId: BigNumberish, supporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+
+  hasViewed: TypedContractMethod<
+    [postId: BigNumberish, viewer: AddressLike],
+    [boolean],
+    "view"
+  >;
+
   isLive: TypedContractMethod<[postId: BigNumberish], [boolean], "view">;
 
   ownerOf: TypedContractMethod<[postId: BigNumberish], [string], "view">;
@@ -406,6 +578,14 @@ export interface TruthBox extends BaseContract {
 
   relateToPost: TypedContractMethod<
     [postId: BigNumberish],
+    [void],
+    "nonpayable"
+  >;
+
+  reportCount: TypedContractMethod<[postId: BigNumberish], [bigint], "view">;
+
+  reportPost: TypedContractMethod<
+    [postId: BigNumberish, reasonURI: string],
     [void],
     "nonpayable"
   >;
@@ -421,9 +601,24 @@ export interface TruthBox extends BaseContract {
   ): T;
 
   getFunction(
+    nameOrSignature: "MAX_CATEGORY_BYTES"
+  ): TypedContractMethod<[], [bigint], "view">;
+  getFunction(
+    nameOrSignature: "MAX_COMMENT_URI_BYTES"
+  ): TypedContractMethod<[], [bigint], "view">;
+  getFunction(
+    nameOrSignature: "MAX_PAYLOAD_URI_BYTES"
+  ): TypedContractMethod<[], [bigint], "view">;
+  getFunction(
+    nameOrSignature: "MAX_PREVIEW_BYTES"
+  ): TypedContractMethod<[], [bigint], "view">;
+  getFunction(
+    nameOrSignature: "MAX_REPORT_URI_BYTES"
+  ): TypedContractMethod<[], [bigint], "view">;
+  getFunction(
     nameOrSignature: "addEncryptedComment"
   ): TypedContractMethod<
-    [postId: BigNumberish, encryptedComment: string, commentHash: BytesLike],
+    [postId: BigNumberish, payloadURI: string, commentHash: BytesLike],
     [bigint],
     "nonpayable"
   >;
@@ -436,6 +631,7 @@ export interface TruthBox extends BaseContract {
     [
       payloadURI: string,
       preview: string,
+      category: string,
       contentHash: BytesLike,
       anonCode: InEuint32Struct,
       moodScore: InEuint32Struct,
@@ -472,6 +668,7 @@ export interface TruthBox extends BaseContract {
         string,
         string,
         string,
+        string,
         bigint,
         bigint,
         bigint,
@@ -485,6 +682,7 @@ export interface TruthBox extends BaseContract {
       ] & {
         payloadURI: string;
         preview: string;
+        category: string;
         contentHash: string;
         visibility: bigint;
         createdAt: bigint;
@@ -508,6 +706,41 @@ export interface TruthBox extends BaseContract {
     "nonpayable"
   >;
   getFunction(
+    nameOrSignature: "hasRelated"
+  ): TypedContractMethod<
+    [postId: BigNumberish, relater: AddressLike],
+    [boolean],
+    "view"
+  >;
+  getFunction(
+    nameOrSignature: "hasReported"
+  ): TypedContractMethod<
+    [postId: BigNumberish, reporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+  getFunction(
+    nameOrSignature: "hasSupportAccess"
+  ): TypedContractMethod<
+    [postId: BigNumberish, supporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+  getFunction(
+    nameOrSignature: "hasSupported"
+  ): TypedContractMethod<
+    [postId: BigNumberish, supporter: AddressLike],
+    [boolean],
+    "view"
+  >;
+  getFunction(
+    nameOrSignature: "hasViewed"
+  ): TypedContractMethod<
+    [postId: BigNumberish, viewer: AddressLike],
+    [boolean],
+    "view"
+  >;
+  getFunction(
     nameOrSignature: "isLive"
   ): TypedContractMethod<[postId: BigNumberish], [boolean], "view">;
   getFunction(
@@ -522,6 +755,16 @@ export interface TruthBox extends BaseContract {
   getFunction(
     nameOrSignature: "relateToPost"
   ): TypedContractMethod<[postId: BigNumberish], [void], "nonpayable">;
+  getFunction(
+    nameOrSignature: "reportCount"
+  ): TypedContractMethod<[postId: BigNumberish], [bigint], "view">;
+  getFunction(
+    nameOrSignature: "reportPost"
+  ): TypedContractMethod<
+    [postId: BigNumberish, reasonURI: string],
+    [void],
+    "nonpayable"
+  >;
   getFunction(
     nameOrSignature: "supportPost"
   ): TypedContractMethod<[postId: BigNumberish], [void], "nonpayable">;
@@ -553,6 +796,13 @@ export interface TruthBox extends BaseContract {
     PostRelatedEvent.InputTuple,
     PostRelatedEvent.OutputTuple,
     PostRelatedEvent.OutputObject
+  >;
+  getEvent(
+    key: "PostReported"
+  ): TypedContractEvent<
+    PostReportedEvent.InputTuple,
+    PostReportedEvent.OutputTuple,
+    PostReportedEvent.OutputObject
   >;
   getEvent(
     key: "PostSupported"
@@ -588,7 +838,7 @@ export interface TruthBox extends BaseContract {
       CommentAddedEvent.OutputObject
     >;
 
-    "PostCreated(uint256,address,bytes32,uint8)": TypedContractEvent<
+    "PostCreated(uint256,address,bytes32,uint8,string)": TypedContractEvent<
       PostCreatedEvent.InputTuple,
       PostCreatedEvent.OutputTuple,
       PostCreatedEvent.OutputObject
@@ -619,6 +869,17 @@ export interface TruthBox extends BaseContract {
       PostRelatedEvent.InputTuple,
       PostRelatedEvent.OutputTuple,
       PostRelatedEvent.OutputObject
+    >;
+
+    "PostReported(uint256,address,uint32,string)": TypedContractEvent<
+      PostReportedEvent.InputTuple,
+      PostReportedEvent.OutputTuple,
+      PostReportedEvent.OutputObject
+    >;
+    PostReported: TypedContractEvent<
+      PostReportedEvent.InputTuple,
+      PostReportedEvent.OutputTuple,
+      PostReportedEvent.OutputObject
     >;
 
     "PostSupported(uint256,uint32)": TypedContractEvent<

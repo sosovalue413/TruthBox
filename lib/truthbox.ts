@@ -14,8 +14,12 @@ export type TruthBoxComment = {
   id: string
   alias: string
   content: string
+  vaultCiphertext?: string
   encryptedPayload: string
+  contentHash?: string
+  author?: `0x${string}`
   createdAt: string
+  storageProvider?: string
   txHash?: string
 }
 
@@ -23,6 +27,7 @@ export type TruthBoxPost = {
   id: string
   alias: string
   content: string
+  vaultCiphertext?: string
   encryptedPayload: string
   encryptedHash: string
   category: string
@@ -38,8 +43,16 @@ export type TruthBoxPost = {
   aiInsight: string
   safeMode: boolean
   comments: TruthBoxComment[]
+  owner?: `0x${string}`
   onChainId?: string
   txHash?: string
+  reports?: number
+  reported?: boolean
+  supportedByViewer?: boolean
+  relatedByViewer?: boolean
+  viewedByViewer?: boolean
+  viewerAccount?: `0x${string}`
+  storageProvider?: string
   status: "local" | "pending" | "on-chain"
 }
 
@@ -47,6 +60,7 @@ export type SupportRoomMessage = {
   id: string
   alias: string
   content: string
+  vaultCiphertext?: string
   encryptedPayload: string
   createdAt: string
   txHash?: string
@@ -58,13 +72,31 @@ export type SupportRoom = {
   name: string
   mode: "therapist" | "trusted-circle" | "ai"
   members: string[]
+  memberRoles?: Record<string, string>
+  inviteLinks?: string[]
+  sharedKeys?: Record<string, string>
   messages: SupportRoomMessage[]
+}
+
+export type TruthBoxModerationState = {
+  mutedAliases: string[]
+  blockedAuthors: string[]
+  reportedPostIds: string[]
+}
+
+export type TruthBoxAiState = {
+  model: string
+  requestsToday: number
+  tokensToday: number
+  lastUsedAt?: string
 }
 
 export type TruthBoxState = {
   identity: TruthBoxIdentity
   posts: TruthBoxPost[]
   rooms: SupportRoom[]
+  moderation?: TruthBoxModerationState
+  ai?: TruthBoxAiState
 }
 
 export type AiInsight = {
@@ -72,6 +104,12 @@ export type AiInsight = {
   moodScore: number
   safeMode: boolean
   insight: string
+  model?: string
+  usage?: {
+    inputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+  }
 }
 
 export const truthBoxCategories = [
@@ -89,10 +127,14 @@ export const visibilityCopy: Record<VisibilityMode, string> = {
   "ai-only": "AI-only mode",
 }
 
+const configuredTruthBoxContract = process.env.NEXT_PUBLIC_TRUTHBOX_CONTRACT?.trim()
+
 export const TRUTHBOX_CHAIN_ID = Number(process.env.NEXT_PUBLIC_TRUTHBOX_CHAIN_ID || "11155111")
 export const TRUTHBOX_CHAIN_NAME = process.env.NEXT_PUBLIC_TRUTHBOX_CHAIN_NAME || "Sepolia"
-export const TRUTHBOX_CONTRACT_ADDRESS = (process.env.NEXT_PUBLIC_TRUTHBOX_CONTRACT ||
-  "0xE355878B2012eAB766164434a1F77fa7c01A86b7") as `0x${string}` | undefined
+export const TRUTHBOX_CONTRACT_ADDRESS = /^0x[a-fA-F0-9]{40}$/.test(configuredTruthBoxContract || "")
+  ? (configuredTruthBoxContract as `0x${string}`)
+  : undefined
+export const TRUTHBOX_DEPLOY_BLOCK = BigInt(process.env.NEXT_PUBLIC_TRUTHBOX_DEPLOY_BLOCK || "10933833")
 
 export const truthBoxAbi = [
   {
@@ -102,6 +144,7 @@ export const truthBoxAbi = [
     inputs: [
       { name: "payloadURI", type: "string" },
       { name: "preview", type: "string" },
+      { name: "category", type: "string" },
       { name: "contentHash", type: "bytes32" },
       {
         name: "anonCode",
@@ -180,12 +223,23 @@ export const truthBoxAbi = [
   },
   {
     type: "function",
+    name: "reportPost",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "reasonURI", type: "string" },
+    ],
+    outputs: [],
+  },
+  {
+    type: "function",
     name: "getPost",
     stateMutability: "view",
     inputs: [{ name: "postId", type: "uint256" }],
     outputs: [
       { name: "payloadURI", type: "string" },
       { name: "preview", type: "string" },
+      { name: "category", type: "string" },
       { name: "contentHash", type: "bytes32" },
       { name: "visibility", type: "uint8" },
       { name: "createdAt", type: "uint64" },
@@ -198,6 +252,92 @@ export const truthBoxAbi = [
       { name: "anonHandle", type: "bytes32" },
       { name: "moodHandle", type: "bytes32" },
     ],
+  },
+  {
+    type: "function",
+    name: "getComment",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "commentId", type: "uint256" },
+    ],
+    outputs: [
+      { name: "payloadURI", type: "string" },
+      { name: "contentHash", type: "bytes32" },
+      { name: "author", type: "address" },
+      { name: "createdAt", type: "uint64" },
+    ],
+  },
+  {
+    type: "function",
+    name: "commentCount",
+    stateMutability: "view",
+    inputs: [{ name: "postId", type: "uint256" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "ownerOf",
+    stateMutability: "view",
+    inputs: [{ name: "postId", type: "uint256" }],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "hasSupported",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "supporter", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "hasRelated",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "relater", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "hasReported",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "reporter", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "hasViewed",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "viewer", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "reportCount",
+    stateMutability: "view",
+    inputs: [{ name: "postId", type: "uint256" }],
+    outputs: [{ name: "", type: "uint32" }],
+  },
+  {
+    type: "function",
+    name: "hasSupportAccess",
+    stateMutability: "view",
+    inputs: [
+      { name: "postId", type: "uint256" },
+      { name: "supporter", type: "address" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
   },
   {
     type: "function",
@@ -214,6 +354,7 @@ export const truthBoxAbi = [
       { name: "owner", type: "address", indexed: true },
       { name: "contentHash", type: "bytes32", indexed: true },
       { name: "visibility", type: "uint8", indexed: false },
+      { name: "category", type: "string", indexed: false },
     ],
   },
   {
@@ -260,6 +401,16 @@ export const truthBoxAbi = [
     inputs: [
       { name: "postId", type: "uint256", indexed: true },
       { name: "supporter", type: "address", indexed: true },
+    ],
+  },
+  {
+    type: "event",
+    name: "PostReported",
+    inputs: [
+      { name: "postId", type: "uint256", indexed: true },
+      { name: "reporter", type: "address", indexed: true },
+      { name: "reports", type: "uint32", indexed: false },
+      { name: "reasonURI", type: "string", indexed: false },
     ],
   },
 ] as const

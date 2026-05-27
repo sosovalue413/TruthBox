@@ -5,9 +5,15 @@ import { useEffect, useMemo, useState } from "react"
 import {
   AlertCircle,
   BadgeCheck,
+  Ban,
   Bot,
   Brain,
+  ChevronRight,
+  Copy,
+  Download,
+  EyeOff,
   Flame,
+  Flag,
   Gauge,
   HeartHandshake,
   KeyRound,
@@ -17,9 +23,11 @@ import {
   RefreshCw,
   Search,
   Send,
+  Settings as SettingsIcon,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   Users,
   Wallet,
 } from "lucide-react"
@@ -43,7 +51,9 @@ import {
 } from "@/lib/truthbox"
 import {
   encryptForVault,
+  exportTruthBoxVault,
   hashForChain,
+  importTruthBoxVault,
   loadTruthBoxState,
   randomId,
   resetTruthBoxState,
@@ -53,13 +63,15 @@ import {
   commentTruthBoxPost,
   connectTruthBoxWallet,
   destroyTruthBoxPost,
-  fetchTruthBoxPostsFromChain,
+  fetchTruthBoxIndex,
   grantTruthBoxSupportAccess,
   publishTruthBoxPost,
   recordTruthBoxView,
   relateTruthBoxPost,
+  reportTruthBoxPost,
   supportTruthBoxPost,
 } from "@/lib/truthbox-chain"
+import { storeEncryptedPayload } from "@/lib/truthbox-storage"
 
 type TruthBoxView = "home" | "dashboard" | "rooms" | "ai" | "vault" | "settings" | "roadmap"
 
@@ -80,12 +92,40 @@ type AiMessage = {
   safeMode?: boolean
 }
 
+type ReadinessCheck = {
+  key: string
+  label: string
+  ready: boolean
+  detail: string
+}
+
+type ReadinessState = {
+  generatedAt: string
+  chain: {
+    network: string
+    contractAddress?: `0x${string}`
+    rpcResponding: boolean
+    postCount: string | null
+  }
+  storage: {
+    provider: string
+    durable: boolean
+    localFallbackAllowed: boolean
+  }
+  ai?: {
+    configured: boolean
+    model: string
+  }
+  checks: ReadinessCheck[]
+}
+
 const navItems: { href: string; label: string; view: TruthBoxView; icon: typeof ShieldCheck }[] = [
   { href: "/", label: "Feed", view: "home", icon: Radio },
   { href: "/dashboard", label: "Dashboard", view: "dashboard", icon: Gauge },
   { href: "/rooms", label: "Rooms", view: "rooms", icon: Users },
   { href: "/ai", label: "AI", view: "ai", icon: Bot },
   { href: "/vault", label: "Vault", view: "vault", icon: LockKeyhole },
+  { href: "/settings", label: "Settings", view: "settings", icon: SettingsIcon },
 ]
 
 const quickReplies = [
@@ -101,6 +141,16 @@ function timeAgo(value: string) {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}h ago`
   return `${Math.floor(hours / 24)}d ago`
+}
+
+function isSameLocalDay(value: string | undefined, date: Date) {
+  if (!value) return false
+  const previous = new Date(value)
+  return (
+    previous.getFullYear() === date.getFullYear() &&
+    previous.getMonth() === date.getMonth() &&
+    previous.getDate() === date.getDate()
+  )
 }
 
 function expiresLabel(post: TruthBoxPost) {
@@ -126,6 +176,39 @@ function shortAddress(address?: string) {
   return `${address.slice(0, 6)}...${address.slice(-4)}`
 }
 
+function isEthAddress(value: string): value is `0x${string}` {
+  return /^0x[a-fA-F0-9]{40}$/.test(value.trim())
+}
+
+function sameAddress(left?: string, right?: string) {
+  return !!left && !!right && left.toLowerCase() === right.toLowerCase()
+}
+
+function canGrantSupportAccess(post: TruthBoxPost | undefined, chain: ChainState): post is TruthBoxPost & { onChainId: string } {
+  return !!post?.onChainId && chain.connected && sameAddress(post.owner, chain.account)
+}
+
+function reportVaultKey(post: TruthBoxPost, reporter?: string) {
+  return post.onChainId && reporter ? `chain:${post.onChainId}:${reporter.toLowerCase()}` : post.id
+}
+
+function isReportedByCurrentViewer(post: TruthBoxPost, state: TruthBoxState, reporter?: `0x${string}`) {
+  const vaultReports = state.moderation?.reportedPostIds || []
+  if (!post.onChainId) return Boolean(post.reported || vaultReports.includes(post.id))
+
+  const reportKey = reportVaultKey(post, reporter)
+  return Boolean(vaultReports.includes(reportKey) || (reporter && sameAddress(post.viewerAccount, reporter) && post.reported))
+}
+
+function isViewerActionSet(
+  post: TruthBoxPost,
+  flag: "supportedByViewer" | "relatedByViewer" | "reported",
+  viewer?: `0x${string}`,
+) {
+  if (!post.onChainId) return Boolean(post[flag])
+  return Boolean(viewer && sameAddress(post.viewerAccount, viewer) && post[flag])
+}
+
 function moodColor(score: number) {
   if (score >= 80) return "bg-rose-500"
   if (score >= 60) return "bg-amber-500"
@@ -133,39 +216,94 @@ function moodColor(score: number) {
   return "bg-emerald-500"
 }
 
-function mergeChainPosts(localPosts: TruthBoxPost[], chainPosts: TruthBoxPost[]) {
+function mergeComments(local: TruthBoxPost["comments"], indexed: TruthBoxPost["comments"]) {
+  const seen = new Set<string>()
+  return [...local, ...indexed].filter((comment) => {
+    const key = comment.id || comment.txHash || comment.contentHash || `${comment.createdAt}:${comment.alias}:${comment.content}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function mergeChainPost(localPost: TruthBoxPost | undefined, post: TruthBoxPost, viewer?: `0x${string}`) {
+  if (!localPost) return post
+
+  const useCachedViewerFlags = !post.viewerAccount && sameAddress(localPost.viewerAccount, viewer)
+  const viewerFlag = (flag: "reported" | "supportedByViewer" | "relatedByViewer") =>
+    post.viewerAccount ? Boolean(post[flag]) : useCachedViewerFlags ? Boolean(localPost[flag]) : false
+
+  return {
+    ...post,
+    id: localPost.id,
+    content: localPost.content || post.content,
+    vaultCiphertext: localPost.vaultCiphertext,
+    encryptedPayload: localPost.encryptedPayload || post.encryptedPayload,
+    encryptedHash: localPost.encryptedHash || post.encryptedHash,
+    category: localPost.category || post.category,
+    moodScore: localPost.moodScore || post.moodScore,
+    moodSignal: localPost.moodSignal || post.moodSignal,
+    aiInsight: localPost.aiInsight || post.aiInsight,
+    safeMode: localPost.safeMode,
+    comments: mergeComments(localPost.comments, post.comments),
+    txHash: localPost.txHash,
+    reports: post.reports ?? localPost.reports,
+    reported: viewerFlag("reported"),
+    supportedByViewer: viewerFlag("supportedByViewer"),
+    relatedByViewer: viewerFlag("relatedByViewer"),
+    viewedByViewer: post.viewerAccount
+      ? Boolean(post.viewedByViewer)
+      : useCachedViewerFlags
+        ? Boolean(localPost.viewedByViewer)
+        : false,
+    viewerAccount: post.viewerAccount || (useCachedViewerFlags ? localPost.viewerAccount : undefined),
+    storageProvider: post.storageProvider || localPost.storageProvider,
+  }
+}
+
+function mergeChainPosts(
+  localPosts: TruthBoxPost[],
+  chainPosts: TruthBoxPost[],
+  options: { pruneMissingOnChain?: boolean; viewer?: `0x${string}` } = {},
+) {
   const localByChainId = new Map(
     localPosts.flatMap((post) => (post.onChainId ? ([[post.onChainId, post]] as const) : [])),
   )
-  const pendingPosts = localPosts.filter((post) => post.status === "pending")
-  const mergedPosts = chainPosts.map((post) => {
-    if (!post.onChainId) return post
-    const localPost = localByChainId.get(post.onChainId)
-    if (!localPost) return post
-
-    return {
-      ...post,
-      id: localPost.id,
-      content: localPost.content || post.content,
-      encryptedPayload: localPost.encryptedPayload || post.encryptedPayload,
-      encryptedHash: localPost.encryptedHash || post.encryptedHash,
-      category: localPost.category || post.category,
-      moodScore: localPost.moodScore || post.moodScore,
-      moodSignal: localPost.moodSignal || post.moodSignal,
-      aiInsight: localPost.aiInsight || post.aiInsight,
-      safeMode: localPost.safeMode,
-      comments: localPost.comments.length ? localPost.comments : post.comments,
-      txHash: localPost.txHash,
-    }
+  const mergedChainIds = new Set(chainPosts.flatMap((post) => (post.onChainId ? [post.onChainId] : [])))
+  const mergedPosts = chainPosts.map((post) =>
+    post.onChainId ? mergeChainPost(localByChainId.get(post.onChainId), post, options.viewer) : post,
+  )
+  const chainIds = chainPosts.flatMap((post) => (post.onChainId ? [Number(post.onChainId)] : []))
+  const pruneFromId = options.pruneMissingOnChain && chainIds.length ? Math.min(...chainIds) : undefined
+  const untouchedLocalPosts = localPosts.filter((post) => {
+    if (!post.onChainId) return true
+    if (mergedChainIds.has(post.onChainId)) return false
+    if (options.pruneMissingOnChain && pruneFromId === undefined) return false
+    if (pruneFromId !== undefined && Number(post.onChainId) >= pruneFromId) return false
+    return true
   })
 
-  return [...pendingPosts, ...mergedPosts]
+  return [...mergedPosts, ...untouchedLocalPosts]
+}
+
+function appendChainPostPage(localPosts: TruthBoxPost[], chainPosts: TruthBoxPost[], viewer?: `0x${string}`) {
+  const pageByChainId = new Map(chainPosts.flatMap((post) => (post.onChainId ? ([[post.onChainId, post]] as const) : [])))
+  const existingChainIds = new Set(localPosts.flatMap((post) => (post.onChainId ? [post.onChainId] : [])))
+  const updatedLocalPosts = localPosts.map((post) => {
+    if (!post.onChainId) return post
+    const pagePost = pageByChainId.get(post.onChainId)
+    return pagePost ? mergeChainPost(post, pagePost, viewer) : post
+  })
+  const newPagePosts = chainPosts.filter((post) => !post.onChainId || !existingChainIds.has(post.onChainId))
+
+  return [...updatedLocalPosts, ...newPagePosts]
 }
 
 function syncChainRooms(existingRooms: SupportRoom[], posts: TruthBoxPost[], alias: string) {
   const existingByPostId = new Map(existingRooms.map((room) => [room.postId, room]))
   const chainRooms = posts
     .filter((post) => post.onChainId)
+    .filter((post) => post.visibility === "group")
     .map((post) => {
       const existingRoom = existingByPostId.get(post.id)
       if (existingRoom) return existingRoom
@@ -175,7 +313,10 @@ function syncChainRooms(existingRooms: SupportRoom[], posts: TruthBoxPost[], ali
         postId: post.id,
         name: `Support room #${post.onChainId}`,
         mode: "trusted-circle",
-        members: [alias, "Trusted address"],
+        members: [alias],
+        memberRoles: { [alias]: "owner" },
+        inviteLinks: [],
+        sharedKeys: {},
         messages: [],
       } satisfies SupportRoom
     })
@@ -183,11 +324,11 @@ function syncChainRooms(existingRooms: SupportRoom[], posts: TruthBoxPost[], ali
   return chainRooms
 }
 
-async function fetchAiInsight(content: string): Promise<AiInsight> {
+async function fetchAiInsight(content: string, model = "auto"): Promise<AiInsight> {
   const response = await fetch("/api/ai/insight", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, model }),
   })
 
   if (!response.ok) throw new Error("AI insight failed")
@@ -204,6 +345,10 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
   })
   const [activeCategory, setActiveCategory] = useState("Trending Confessions")
   const [query, setQuery] = useState("")
+  const [feedCursor, setFeedCursor] = useState<string | null>(null)
+  const [feedNextCursor, setFeedNextCursor] = useState<string | null>(null)
+  const [feedTotal, setFeedTotal] = useState(0)
+  const [isHydratingFeed, setIsHydratingFeed] = useState(false)
   const [content, setContent] = useState("")
   const [category, setCategory] = useState("Mental Health")
   const [visibility, setVisibility] = useState<VisibilityMode>("public")
@@ -214,7 +359,15 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({})
   const [roomDraft, setRoomDraft] = useState("")
   const [supporterAddress, setSupporterAddress] = useState("")
+  const [memberAddress, setMemberAddress] = useState("")
+  const [memberRole, setMemberRole] = useState("listener")
+  const [vaultBackup, setVaultBackup] = useState("")
+  const [vaultImport, setVaultImport] = useState("")
+  const [vaultPassphrase, setVaultPassphrase] = useState("")
+  const [vaultMessage, setVaultMessage] = useState("")
+  const [storageMessage, setStorageMessage] = useState("")
   const [aiDraft, setAiDraft] = useState("")
+  const [aiModel, setAiModel] = useState("auto")
   const [aiThread, setAiThread] = useState<AiMessage[]>([
     {
       id: "ai-welcome",
@@ -226,34 +379,51 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
   const [isAiThinking, setIsAiThinking] = useState(false)
   const [aiError, setAiError] = useState("")
   const [lastAiInsight, setLastAiInsight] = useState<AiInsight | null>(null)
+  const [readiness, setReadiness] = useState<ReadinessState | null>(null)
 
   useEffect(() => {
     let mounted = true
 
-    loadTruthBoxState().then(async (loaded) => {
-      let hydratedState = loaded
+    loadTruthBoxState().then((loaded) => {
+      if (!mounted) return
+
+      setState(loaded)
+      setAiModel(loaded.ai?.model || "auto")
+      setFeedTotal(loaded.posts.length)
+      setFeedNextCursor(null)
+      setSelectedPostId(loaded.posts[0]?.id || null)
 
       if (TRUTHBOX_CONTRACT_ADDRESS) {
-        try {
-          const chainPosts = await fetchTruthBoxPostsFromChain()
-          const posts = mergeChainPosts(loaded.posts, chainPosts)
-          hydratedState = {
-            ...loaded,
-            posts,
-            rooms: syncChainRooms(loaded.rooms, posts, loaded.identity.alias),
+        setIsHydratingFeed(true)
+        void (async () => {
+          try {
+            const index = await fetchTruthBoxIndex({ limit: 12 })
+            if (!mounted) return
+            setState((current) => {
+              const base = current || loaded
+              const posts = mergeChainPosts(base.posts, index.posts, { pruneMissingOnChain: true })
+              const hydratedState = {
+                ...base,
+                posts,
+                rooms: syncChainRooms(base.rooms, posts, base.identity.alias),
+              }
+              saveTruthBoxState(hydratedState)
+              return hydratedState
+            })
+            setFeedTotal(index.total)
+            setFeedNextCursor(index.nextCursor)
+            setSelectedPostId((current) => current || index.posts[0]?.id || null)
+          } catch (error) {
+            if (!mounted) return
+            setChain((current) => ({
+              ...current,
+              message: error instanceof Error ? `Contract read failed: ${error.message}` : "Contract read failed.",
+            }))
+          } finally {
+            if (mounted) setIsHydratingFeed(false)
           }
-          saveTruthBoxState(hydratedState)
-        } catch (error) {
-          setChain((current) => ({
-            ...current,
-            message: error instanceof Error ? `Contract read failed: ${error.message}` : "Contract read failed.",
-          }))
-        }
+        })()
       }
-
-      if (!mounted) return
-      setState(hydratedState)
-      setSelectedPostId(hydratedState.posts[0]?.id || null)
     })
 
     return () => {
@@ -261,8 +431,47 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     }
   }, [])
 
+  useEffect(() => {
+    if (!state || !TRUTHBOX_CONTRACT_ADDRESS) return
+
+    const handle = window.setTimeout(() => {
+      refreshIndexedFeed(null)
+    }, 350)
+
+    return () => window.clearTimeout(handle)
+    // This refresh is tied to feed filters; the initial load effect owns state hydration.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCategory, query, chain.account])
+
+  useEffect(() => {
+    let mounted = true
+
+    fetch("/api/readiness", { cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Readiness check failed")
+        return (await response.json()) as ReadinessState
+      })
+      .then((result) => {
+        if (mounted) setReadiness(result)
+      })
+      .catch(() => {
+        if (mounted) setReadiness(null)
+      })
+
+    return () => {
+      mounted = false
+    }
+  }, [])
+
   const livePosts = useMemo(() => {
-    const posts = state?.posts.filter(isPostAlive) || []
+    const moderation = state?.moderation
+    const posts =
+      state?.posts.filter(
+        (post) =>
+          isPostAlive(post) &&
+          !moderation?.mutedAliases.includes(post.alias) &&
+          !(post.owner && moderation?.blockedAuthors.includes(post.owner)),
+      ) || []
     const filteredByCategory =
       activeCategory === "Trending Confessions" ? posts : posts.filter((post) => post.category === activeCategory)
     const normalizedQuery = query.trim().toLowerCase()
@@ -274,18 +483,104 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
         post.alias.toLowerCase().includes(normalizedQuery) ||
         post.category.toLowerCase().includes(normalizedQuery),
     )
-  }, [activeCategory, query, state?.posts])
+  }, [activeCategory, query, state?.moderation, state?.posts])
 
   const selectedPost = state?.posts.find((post) => post.id === selectedPostId) || state?.posts[0]
   const selectedRoom = state?.rooms.find((room) => room.postId === selectedPost?.id) || state?.rooms[0]
   const onChainCount = state?.posts.filter((post) => post.status === "on-chain").length || 0
+  const localPostCount = Math.max(0, (state?.posts.length || 0) - onChainCount)
+  const highRiskCount = state?.posts.filter((post) => post.safeMode || post.moodScore >= 80).length || 0
+  const latestPosts = state?.posts.slice(0, 6) || []
+  const chainCoverage = state?.posts.length ? Math.round((onChainCount / state.posts.length) * 100) : 0
   const averageMood = state?.posts.length
     ? Math.round(state.posts.reduce((sum, post) => sum + post.moodScore, 0) / state.posts.length)
     : 0
+  const readinessChecks: ReadinessCheck[] = [
+    ...(readiness?.checks || [
+      {
+        key: "contract",
+        label: "Contract configured",
+        ready: Boolean(TRUTHBOX_CONTRACT_ADDRESS),
+        detail: TRUTHBOX_CONTRACT_ADDRESS ? shortAddress(TRUTHBOX_CONTRACT_ADDRESS) : "Missing NEXT_PUBLIC_TRUTHBOX_CONTRACT",
+      },
+      {
+        key: "rpc",
+        label: "RPC index responding",
+        ready: feedTotal >= 0 && !isHydratingFeed,
+        detail: isHydratingFeed ? "Checking chain index" : `${feedTotal} indexed posts`,
+      },
+    ]),
+    {
+      key: "wallet",
+      label: "Wallet network guard",
+      ready: chain.connected,
+      detail: chain.connected ? shortAddress(chain.account) : "Wallet connection required for writes",
+    },
+    {
+      key: "moderation",
+      label: "Local moderation vault",
+      ready: Boolean(state?.moderation),
+      detail: state?.moderation ? "Mute, block, and report state available" : "Vault not initialized",
+    },
+  ]
+  const readyCheckCount = readinessChecks.filter((check) => check.ready).length
+  const readinessLabel = readiness ? `${readyCheckCount}/${readinessChecks.length} checks ready` : "Checking readiness"
+  const aiStatusLabel = isAiThinking ? "Thinking..." : readiness?.ai?.configured ? "OpenAI ready" : "Safe fallback"
+  const dashboardActions = [
+    {
+      label: "Contract writes",
+      value: TRUTHBOX_CONTRACT_ADDRESS ? shortAddress(TRUTHBOX_CONTRACT_ADDRESS) : "Missing contract",
+      ready: Boolean(TRUTHBOX_CONTRACT_ADDRESS),
+    },
+    {
+      label: "RPC reads",
+      value: readiness ? (readiness.chain.rpcResponding ? `${readiness.chain.postCount || "0"} posts indexed` : "Index unavailable") : "Checking index",
+      ready: readiness ? Boolean(readiness.chain.rpcResponding) : false,
+    },
+    {
+      label: "Durable storage",
+      value: readiness ? (readiness.storage.durable ? `${readiness.storage.provider} ready` : "Pinata/Cloudinary needed") : "Checking storage",
+      ready: readiness ? Boolean(readiness.storage.durable) : false,
+    },
+    {
+      label: "Wallet guard",
+      value: chain.connected ? shortAddress(chain.account) : "Connect for writes",
+      ready: chain.connected,
+    },
+  ]
 
   function persist(nextState: TruthBoxState) {
     setState(nextState)
     saveTruthBoxState(nextState)
+  }
+
+  async function refreshIndexedFeed(cursor: string | null = null) {
+    if (!state || !TRUTHBOX_CONTRACT_ADDRESS) return
+
+    setIsHydratingFeed(true)
+    try {
+      const index = await fetchTruthBoxIndex({
+        limit: 12,
+        cursor,
+        query,
+        category: activeCategory,
+        viewer: chain.account,
+      })
+      const pruneMissingOnChain = !cursor && !query.trim() && activeCategory === "Trending Confessions"
+      const posts = cursor
+        ? appendChainPostPage(state.posts, index.posts, chain.account)
+        : mergeChainPosts(state.posts, index.posts, { pruneMissingOnChain, viewer: chain.account })
+      const nextState = { ...state, posts, rooms: syncChainRooms(state.rooms, posts, state.identity.alias) }
+
+      persist(nextState)
+      setFeedCursor(cursor)
+      setFeedTotal(index.total)
+      setFeedNextCursor(index.nextCursor)
+    } catch (error) {
+      setComposerMessage(error instanceof Error ? error.message : "Chain index refresh failed.")
+    } finally {
+      setIsHydratingFeed(false)
+    }
   }
 
   function blockLocalOnlyAction(post: TruthBoxPost, action: string) {
@@ -332,9 +627,27 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     setComposerMessage("Encrypting confession and preparing private AI insight...")
 
     try {
-      const insight = await fetchAiInsight(content)
-      const encryptedPayload = await encryptForVault(state.identity.secret, content)
-      const encryptedHash = await hashForChain(content)
+      const plainContent = content.trim()
+      const insight = await fetchAiInsight(plainContent, aiModel)
+      const encryptedVaultPayload = await encryptForVault(state.identity.secret, plainContent)
+      const encryptedHash = await hashForChain(plainContent)
+      setComposerMessage("Storing encrypted payload URI...")
+      const storage = await storeEncryptedPayload({
+        encryptedPayload: encryptedVaultPayload,
+        contentHash: encryptedHash,
+        kind: "post",
+        category,
+        wallet: chain.account,
+      })
+      setStorageMessage(
+        storage.durable
+          ? `Encrypted payload stored with ${storage.provider}.`
+          : storage.warning || "Encrypted payload stored in local fallback mode.",
+      )
+      if (chain.connected && TRUTHBOX_CONTRACT_ADDRESS && !storage.durable) {
+        setComposerMessage("Configure Pinata or Cloudinary durable storage before publishing this confession on-chain.")
+        return
+      }
       const now = new Date()
       const expiresAt =
         burnRule === "24h"
@@ -346,8 +659,9 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
       const post: TruthBoxPost = {
         id: randomId("post"),
         alias: state.identity.alias,
-        content: content.trim(),
-        encryptedPayload,
+        content: plainContent,
+        vaultCiphertext: encryptedVaultPayload,
+        encryptedPayload: storage.uri,
         encryptedHash,
         category,
         visibility,
@@ -362,6 +676,7 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
         safeMode: insight.safeMode,
         aiInsight: insight.insight,
         comments: [],
+        storageProvider: storage.provider,
         status: TRUTHBOX_CONTRACT_ADDRESS ? "pending" : "local",
       }
 
@@ -374,6 +689,8 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
           ...post,
           txHash: receipt.hash,
           onChainId: receipt.postId,
+          owner: chain.account,
+          viewerAccount: chain.account,
           status: "on-chain" as const,
         }
         const posts = [onChainPost, ...state.posts]
@@ -401,6 +718,10 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
       setComposerMessage("Connect your wallet before recording support on-chain.")
       return
     }
+    if (post.onChainId && isViewerActionSet(post, "supportedByViewer", chain.account)) {
+      setComposerMessage("This wallet has already sent support for that confession.")
+      return
+    }
 
     if (post.onChainId && chain.connected) {
       setComposerMessage("Sending support transaction...")
@@ -410,7 +731,13 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
           ...state,
           posts: state.posts.map((item) =>
             item.id === post.id
-              ? { ...item, support: Number(receipt.support ?? BigInt(item.support + 1)), txHash: receipt.hash }
+              ? {
+                  ...item,
+                  support: Number(receipt.support ?? BigInt(item.support + 1)),
+                  supportedByViewer: true,
+                  viewerAccount: chain.account,
+                  txHash: receipt.hash,
+                }
               : item,
           ),
         })
@@ -434,6 +761,10 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
       setComposerMessage("Connect your wallet before recording relate on-chain.")
       return
     }
+    if (post.onChainId && isViewerActionSet(post, "relatedByViewer", chain.account)) {
+      setComposerMessage("This wallet has already sent a relate signal for that confession.")
+      return
+    }
 
     if (post.onChainId && chain.connected) {
       setComposerMessage("Sending relate transaction...")
@@ -443,7 +774,13 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
           ...state,
           posts: state.posts.map((item) =>
             item.id === post.id
-              ? { ...item, relates: Number(receipt.relates ?? BigInt(item.relates + 1)), txHash: receipt.hash }
+              ? {
+                  ...item,
+                  relates: Number(receipt.relates ?? BigInt(item.relates + 1)),
+                  relatedByViewer: true,
+                  viewerAccount: chain.account,
+                  txHash: receipt.hash,
+                }
               : item,
           ),
         })
@@ -465,25 +802,49 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     if (blockLocalOnlyAction(post, "encrypted reply")) return
     const draft = commentDrafts[post.id]?.trim()
     if (!draft) return
-    const encryptedPayload = await encryptForVault(state.identity.secret, draft)
-    const commentHash = await hashForChain(draft)
-    const nextComment = {
-      id: randomId("comment"),
-      alias: state.identity.alias,
-      content: draft,
-      encryptedPayload,
-      createdAt: new Date().toISOString(),
-    }
 
     if (post.onChainId && !chain.connected) {
       setComposerMessage("Connect your wallet before publishing this encrypted reply on-chain.")
       return
     }
 
+    let commentHash: string
+    let encryptedVaultPayload: string
+    let storage: Awaited<ReturnType<typeof storeEncryptedPayload>>
+
+    try {
+      encryptedVaultPayload = await encryptForVault(state.identity.secret, draft)
+      commentHash = await hashForChain(draft)
+      storage = await storeEncryptedPayload({
+        encryptedPayload: encryptedVaultPayload,
+        contentHash: commentHash,
+        kind: "comment",
+        category: post.category,
+        wallet: chain.account,
+      })
+    } catch (error) {
+      setComposerMessage(error instanceof Error ? error.message : "Encrypted reply storage failed.")
+      return
+    }
+    if (post.onChainId && !storage.durable) {
+      setComposerMessage("Configure durable encrypted storage before publishing this reply on-chain.")
+      return
+    }
+    const nextComment = {
+      id: randomId("comment"),
+      alias: state.identity.alias,
+      content: draft,
+      vaultCiphertext: encryptedVaultPayload,
+      encryptedPayload: storage.uri,
+      contentHash: commentHash,
+      storageProvider: storage.provider,
+      createdAt: new Date().toISOString(),
+    }
+
     if (post.onChainId && chain.connected) {
       setComposerMessage("Publishing encrypted reply on-chain...")
       try {
-        const receipt = await commentTruthBoxPost(post.onChainId, encryptedPayload, commentHash as `0x${string}`)
+        const receipt = await commentTruthBoxPost(post.onChainId, storage.uri, commentHash as `0x${string}`)
         persist({
           ...state,
           posts: state.posts.map((item) =>
@@ -538,12 +899,24 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
 
   async function recordPostView(post: TruthBoxPost) {
     if (!state || !post.onChainId || !chain.connected) return
+    if (post.viewedByViewer && sameAddress(post.viewerAccount, chain.account)) {
+      setComposerMessage("This wallet already recorded a view for that confession.")
+      return
+    }
     try {
       const receipt = await recordTruthBoxView(post.onChainId)
       persist({
         ...state,
         posts: state.posts.map((item) =>
-          item.id === post.id ? { ...item, views: Number(receipt.views ?? BigInt(item.views + 1)), txHash: receipt.hash } : item,
+          item.id === post.id
+            ? {
+                ...item,
+                views: Number(receipt.views ?? BigInt(item.views + 1)),
+                viewedByViewer: true,
+                viewerAccount: chain.account,
+                txHash: receipt.hash,
+              }
+            : item,
         ),
       })
     } catch (error) {
@@ -558,13 +931,174 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
       return
     }
 
+    const address = supporterAddress.trim()
+    if (!isEthAddress(address)) {
+      setComposerMessage("Enter a valid wallet address before granting encrypted access.")
+      return
+    }
+    if (!canGrantSupportAccess(selectedPost, chain)) {
+      setComposerMessage("Only the connected owner wallet can grant encrypted access on-chain.")
+      return
+    }
+
     setComposerMessage("Granting encrypted support-room access...")
     try {
-      await grantTruthBoxSupportAccess(selectedPost.onChainId, supporterAddress.trim() as `0x${string}`)
+      await grantTruthBoxSupportAccess(selectedPost.onChainId, address)
       setComposerMessage("Support access granted on-chain.")
       setSupporterAddress("")
     } catch (error) {
       setComposerMessage(error instanceof Error ? error.message : "Access grant failed.")
+    }
+  }
+
+  async function reportPostAbuse(post: TruthBoxPost) {
+    if (!state) return
+    if (post.onChainId && (!chain.connected || !chain.account)) {
+      setComposerMessage("Connect your wallet before filing an on-chain abuse report.")
+      return
+    }
+    if (isReportedByCurrentViewer(post, state, chain.account)) {
+      setComposerMessage("This confession is already marked as reported in your vault.")
+      return
+    }
+
+    setComposerMessage("Encrypting abuse report...")
+    try {
+      const reason = `TruthBox abuse report for ${post.id} at ${new Date().toISOString()}`
+      const encryptedReport = await encryptForVault(state.identity.secret, reason)
+      const reportHash = await hashForChain(reason)
+      const storage = await storeEncryptedPayload({
+        encryptedPayload: encryptedReport,
+        contentHash: reportHash,
+        kind: "report",
+        category: post.category,
+        wallet: chain.account,
+      })
+      if (post.onChainId && !storage.durable) {
+        setComposerMessage("Configure durable encrypted storage before filing this report on-chain.")
+        return
+      }
+      let reports = (post.reports || 0) + 1
+      let txHash = post.txHash
+
+      if (post.onChainId) {
+        const receipt = await reportTruthBoxPost(post.onChainId, storage.uri)
+        reports = Number(receipt.reports ?? reports)
+        txHash = receipt.hash
+      }
+
+      const reportedPostIds = Array.from(new Set([...(state.moderation?.reportedPostIds || []), reportVaultKey(post, chain.account)]))
+      persist({
+        ...state,
+        moderation: {
+          mutedAliases: state.moderation?.mutedAliases || [],
+          blockedAuthors: state.moderation?.blockedAuthors || [],
+          reportedPostIds,
+        },
+        posts: state.posts.map((item) =>
+          item.id === post.id ? { ...item, reports, reported: true, viewerAccount: chain.account, txHash } : item,
+        ),
+      })
+      setComposerMessage(post.onChainId ? "Abuse report recorded on-chain." : "Abuse report saved in your vault.")
+    } catch (error) {
+      setComposerMessage(error instanceof Error ? error.message : "Abuse report failed.")
+    }
+  }
+
+  function mutePostAlias(post: TruthBoxPost) {
+    if (!state) return
+    const mutedAliases = Array.from(new Set([...(state.moderation?.mutedAliases || []), post.alias]))
+    persist({
+      ...state,
+      moderation: {
+        mutedAliases,
+        blockedAuthors: state.moderation?.blockedAuthors || [],
+        reportedPostIds: state.moderation?.reportedPostIds || [],
+      },
+    })
+    setComposerMessage(`${post.alias} is muted locally.`)
+  }
+
+  function blockPostAuthor(post: TruthBoxPost) {
+    if (!state || !post.owner) {
+      mutePostAlias(post)
+      return
+    }
+
+    const blockedAuthors = Array.from(new Set([...(state.moderation?.blockedAuthors || []), post.owner]))
+    persist({
+      ...state,
+      moderation: {
+        mutedAliases: state.moderation?.mutedAliases || [],
+        blockedAuthors,
+        reportedPostIds: state.moderation?.reportedPostIds || [],
+      },
+    })
+    setComposerMessage(`${shortAddress(post.owner)} is blocked locally.`)
+  }
+
+  async function addSelectedRoomMember() {
+    if (!state || !selectedRoom || !memberAddress.trim()) return
+    setComposerMessage("Adding encrypted room member...")
+    try {
+      const address = memberAddress.trim()
+      const invite = `truthbox://room/${selectedRoom.id}/invite/${randomId("invite")}`
+      const sharedKey = await encryptForVault(state.identity.secret, `${selectedRoom.id}:${address}:${Date.now()}`)
+      let accessGranted = false
+
+      if (isEthAddress(address) && canGrantSupportAccess(selectedPost, chain)) {
+        await grantTruthBoxSupportAccess(selectedPost.onChainId, address)
+        accessGranted = true
+      }
+
+      persist({
+        ...state,
+        rooms: state.rooms.map((room) =>
+          room.id === selectedRoom.id
+            ? {
+                ...room,
+                members: Array.from(new Set([...room.members, address])),
+                memberRoles: { ...(room.memberRoles || {}), [address]: memberRole },
+                inviteLinks: Array.from(new Set([...(room.inviteLinks || []), invite])),
+                sharedKeys: { ...(room.sharedKeys || {}), [address]: sharedKey },
+              }
+            : room,
+        ),
+      })
+      setMemberAddress("")
+      setComposerMessage(
+        accessGranted ? "Member added and encrypted handle access granted on-chain." : "Member added with an encrypted local room key.",
+      )
+    } catch (error) {
+      setComposerMessage(error instanceof Error ? error.message : "Room member update failed.")
+    }
+  }
+
+  async function generateVaultBackup() {
+    if (!state) return
+    try {
+      setVaultBackup(await exportTruthBoxVault(state, vaultPassphrase))
+      setVaultMessage("Encrypted vault backup generated.")
+    } catch (error) {
+      setVaultMessage(error instanceof Error ? error.message : "Vault backup failed.")
+    }
+  }
+
+  async function copyVaultBackup() {
+    if (!vaultBackup) return
+    await navigator.clipboard.writeText(vaultBackup)
+    setVaultMessage("Vault backup copied to clipboard.")
+  }
+
+  async function restoreVaultBackup() {
+    try {
+      const imported = await importTruthBoxVault(vaultImport, vaultPassphrase)
+      setState(imported)
+      setSelectedPostId(imported.posts[0]?.id || null)
+      setVaultImport("")
+      setVaultMessage("Encrypted vault restored locally.")
+    } catch (error) {
+      setVaultMessage(error instanceof Error ? error.message : "Vault restore failed.")
     }
   }
 
@@ -581,14 +1115,34 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     }
 
     const plainMessage = roomDraft.trim()
-    const encryptedPayload = await encryptForVault(state.identity.secret, roomDraft)
+    let commentHash: string
+    let encryptedVaultPayload: string
+    let storage: Awaited<ReturnType<typeof storeEncryptedPayload>>
+
+    try {
+      encryptedVaultPayload = await encryptForVault(state.identity.secret, plainMessage)
+      commentHash = await hashForChain(plainMessage)
+      storage = await storeEncryptedPayload({
+        encryptedPayload: encryptedVaultPayload,
+        contentHash: commentHash,
+        kind: "room-message",
+        category: sourcePost?.category,
+        wallet: chain.account,
+      })
+    } catch (error) {
+      setComposerMessage(error instanceof Error ? error.message : "Support-room message storage failed.")
+      return
+    }
+    if (sourcePost?.onChainId && !storage.durable) {
+      setComposerMessage("Configure durable encrypted storage before anchoring this support-room message on-chain.")
+      return
+    }
     let txHash: string | undefined
 
     if (sourcePost?.onChainId && chain.connected) {
       setComposerMessage("Anchoring support-room message on-chain...")
       try {
-        const commentHash = await hashForChain(plainMessage)
-        const receipt = await commentTruthBoxPost(sourcePost.onChainId, encryptedPayload, commentHash as `0x${string}`)
+        const receipt = await commentTruthBoxPost(sourcePost.onChainId, storage.uri, commentHash as `0x${string}`)
         txHash = receipt.hash
         setComposerMessage("Support-room message anchored on-chain.")
       } catch (error) {
@@ -601,7 +1155,8 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
       id: randomId("room-message"),
       alias: state.identity.alias,
       content: plainMessage,
-      encryptedPayload,
+      vaultCiphertext: encryptedVaultPayload,
+      encryptedPayload: storage.uri,
       txHash,
       createdAt: new Date().toISOString(),
     }
@@ -630,8 +1185,23 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     setIsAiThinking(true)
 
     try {
-      const insight = await fetchAiInsight(userMessage.content)
+      const insight = await fetchAiInsight(userMessage.content, aiModel)
       setLastAiInsight(insight)
+      if (state) {
+        const now = new Date()
+        const carryUsage = isSameLocalDay(state.ai?.lastUsedAt, now)
+        const requestsToday = carryUsage ? state.ai?.requestsToday || 0 : 0
+        const tokensToday = carryUsage ? state.ai?.tokensToday || 0 : 0
+        persist({
+          ...state,
+          ai: {
+            model: aiModel,
+            requestsToday: requestsToday + 1,
+            tokensToday: tokensToday + (insight.usage?.totalTokens || 0),
+            lastUsedAt: now.toISOString(),
+          },
+        })
+      }
       setAiThread((thread) => [
         ...thread,
         {
@@ -664,10 +1234,15 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
     resetTruthBoxState()
     let fresh = await loadTruthBoxState()
     if (TRUTHBOX_CONTRACT_ADDRESS) {
-      const chainPosts = await fetchTruthBoxPostsFromChain()
-      const posts = mergeChainPosts(fresh.posts, chainPosts)
+      const index = await fetchTruthBoxIndex({ limit: 12, query, category: activeCategory, viewer: chain.account })
+      const posts = mergeChainPosts(fresh.posts, index.posts, {
+        pruneMissingOnChain: !query.trim() && activeCategory === "Trending Confessions",
+        viewer: chain.account,
+      })
       fresh = { ...fresh, posts, rooms: syncChainRooms(fresh.rooms, posts, fresh.identity.alias) }
       saveTruthBoxState(fresh)
+      setFeedTotal(index.total)
+      setFeedNextCursor(index.nextCursor)
     }
     setState(fresh)
     setSelectedPostId(fresh.posts[0]?.id || null)
@@ -811,7 +1386,7 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                         className="min-h-28 resize-none border-slate-200 bg-slate-50 focus-visible:ring-emerald-500 dark:border-slate-700 dark:bg-slate-950"
                       />
                       <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                        <p className="text-sm text-slate-500">{composerMessage || chain.message}</p>
+                        <p className="text-sm text-slate-500">{composerMessage || storageMessage || chain.message}</p>
                         <Button
                           onClick={createPost}
                           disabled={!content.trim() || isPosting}
@@ -850,6 +1425,17 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                   </div>
                 </div>
 
+                <div className="flex flex-col gap-2 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-500 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
+                  <span>
+                    {isHydratingFeed ? "Refreshing indexed chain data..." : `${feedTotal || livePosts.length} indexed results`}
+                    {feedCursor ? " · paged" : ""}
+                  </span>
+                  <Button variant="outline" size="sm" onClick={() => refreshIndexedFeed(null)} disabled={isHydratingFeed}>
+                    {isHydratingFeed ? <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                    Refresh index
+                  </Button>
+                </div>
+
                 <div className="space-y-4">
                   {livePosts.map((post) => (
                     <PostCard
@@ -862,10 +1448,24 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                       onRelate={() => relateToPost(post)}
                       onRecordView={() => recordPostView(post)}
                       onBurn={() => burnPost(post)}
+                      onReport={() => reportPostAbuse(post)}
+                      onMute={() => mutePostAlias(post)}
+                      onBlock={() => blockPostAuthor(post)}
                       onCommentDraft={(value) => setCommentDrafts((drafts) => ({ ...drafts, [post.id]: value }))}
                       onAddComment={() => addComment(post)}
                     />
                   ))}
+                  {feedNextCursor && (
+                    <Button
+                      variant="outline"
+                      onClick={() => refreshIndexedFeed(feedNextCursor)}
+                      disabled={isHydratingFeed}
+                      className="w-full"
+                    >
+                      <ChevronRight className="mr-2 h-4 w-4" />
+                      Load more indexed posts
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -878,37 +1478,106 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
 
         {view === "dashboard" && (
           <main className="mx-auto max-w-7xl px-4 py-6">
-            <SectionHeading title="Dashboard" subtitle="Private activity, encrypted state, and demo readiness." />
-            <div className="grid gap-4 md:grid-cols-4">
-              <Metric label="Confessions" value={state.posts.length.toString()} icon={MessageCircle} />
-              <Metric label="On-chain" value={onChainCount.toString()} icon={BadgeCheck} />
-              <Metric label="Avg mood risk" value={`${averageMood}%`} icon={Brain} />
-              <Metric label="Support rooms" value={state.rooms.length.toString()} icon={Users} />
-            </div>
-            <div className="mt-6 grid gap-4 lg:grid-cols-[1fr_0.8fr]">
-              <div className="rounded-md border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="text-lg font-semibold">Privacy ledger</h2>
-                <div className="mt-4 space-y-3">
-                  {state.posts.slice(0, 5).map((post) => (
-                    <div key={post.id} className="grid gap-3 rounded-md border border-slate-100 p-3 sm:grid-cols-[1fr_auto] dark:border-slate-800">
-                      <div>
-                        <p className="font-medium">{post.alias}</p>
-                        <p className="mt-1 text-sm text-slate-500">{post.encryptedHash.slice(0, 18)}... encrypted payload stored</p>
-                      </div>
-                      <Badge className={post.status === "on-chain" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}>
-                        {post.status}
-                      </Badge>
+            <div className="mb-5 overflow-hidden rounded-md border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <div className="grid gap-5 p-5 lg:grid-cols-[1.4fr_0.9fr]">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge className="bg-emerald-100 text-emerald-800">Sepolia command center</Badge>
+                    <Badge variant="outline">{readinessLabel}</Badge>
+                  </div>
+                  <h1 className="mt-4 max-w-3xl text-3xl font-semibold tracking-tight text-slate-950 dark:text-white">
+                    Production dashboard
+                  </h1>
+                  <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
+                    Live contract state, encrypted storage health, wallet readiness, and moderation signals in one place.
+                  </p>
+                </div>
+                <div className="grid gap-2 text-sm">
+                  {dashboardActions.map((item) => (
+                    <div key={item.label} className="flex items-center justify-between gap-3 border-b border-slate-100 py-2 last:border-0 dark:border-slate-800">
+                      <span className="text-slate-500">{item.label}</span>
+                      <span className={`font-medium ${item.ready ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}>
+                        {item.value}
+                      </span>
                     </div>
                   ))}
                 </div>
               </div>
+              <div className="grid border-t border-slate-100 bg-slate-50/80 text-sm dark:border-slate-800 dark:bg-slate-950/70 sm:grid-cols-3">
+                <div className="border-b border-slate-100 px-5 py-3 dark:border-slate-800 sm:border-b-0 sm:border-r">
+                  <span className="text-slate-500">Chain coverage</span>
+                  <span className="ml-2 font-semibold">{chainCoverage}% on-chain</span>
+                </div>
+                <div className="border-b border-slate-100 px-5 py-3 dark:border-slate-800 sm:border-b-0 sm:border-r">
+                  <span className="text-slate-500">Local drafts</span>
+                  <span className="ml-2 font-semibold">{localPostCount}</span>
+                </div>
+                <div className="px-5 py-3">
+                  <span className="text-slate-500">Risk watch</span>
+                  <span className="ml-2 font-semibold">{highRiskCount} elevated</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-4">
+              <Metric label="Confessions" value={state.posts.length.toString()} detail={`${onChainCount} anchored`} icon={MessageCircle} tone="slate" />
+              <Metric label="On-chain" value={onChainCount.toString()} detail={`${chainCoverage}% coverage`} icon={BadgeCheck} tone="emerald" />
+              <Metric label="Avg mood risk" value={`${averageMood}%`} detail={`${highRiskCount} elevated`} icon={Brain} tone="cyan" />
+              <Metric label="Support rooms" value={state.rooms.length.toString()} detail="Selective access" icon={Users} tone="violet" />
+            </div>
+            <div className="mt-6 grid gap-4 lg:grid-cols-[1fr_0.8fr]">
               <div className="rounded-md border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="text-lg font-semibold">Live status</h2>
-                <div className="mt-4 space-y-3 text-sm">
-                  <VaultLine label="Network" value={TRUTHBOX_CHAIN_NAME} />
-                  <VaultLine label="Contract" value={TRUTHBOX_CONTRACT_ADDRESS ? shortAddress(TRUTHBOX_CONTRACT_ADDRESS) : "Not configured"} />
-                  <VaultLine label="Wallet" value={shortAddress(chain.account)} />
-                  <VaultLine label="Posts loaded" value={state.posts.length.toString()} />
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                  <div>
+                    <h2 className="text-lg font-semibold">Privacy ledger</h2>
+                    <p className="mt-1 text-sm text-slate-500">Recent encrypted payloads and their chain/storage state.</p>
+                  </div>
+                  <Badge variant="outline">{latestPosts.length} recent</Badge>
+                </div>
+                <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+                  {latestPosts.map((post) => (
+                    <div key={post.id} className="grid gap-3 py-3 sm:grid-cols-[1fr_auto] sm:items-center">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium">{post.alias}</p>
+                          <Badge variant="outline">{post.category}</Badge>
+                          {post.safeMode && <Badge className="bg-rose-100 text-rose-800">safe mode</Badge>}
+                        </div>
+                        <p className="mt-1 truncate text-sm text-slate-500">
+                          {post.encryptedHash.slice(0, 18)}... · {post.storageProvider || "storage pending"} · {expiresLabel(post)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 sm:justify-end">
+                        <Badge className={post.status === "on-chain" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}>
+                          {post.status}
+                        </Badge>
+                        <span className="text-xs text-slate-400">{post.onChainId ? `#${post.onChainId}` : "local"}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {!latestPosts.length && <p className="py-6 text-sm text-slate-500">No posts yet. Publish an on-chain confession to populate the ledger.</p>}
+                </div>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-lg font-semibold">Readiness checks</h2>
+                    <p className="mt-1 text-sm text-slate-500">Production env and chain health.</p>
+                  </div>
+                  <Badge className={readyCheckCount === readinessChecks.length ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}>
+                    {readiness ? `${readyCheckCount}/${readinessChecks.length}` : "Checking"}
+                  </Badge>
+                </div>
+                <div className="mt-4 space-y-2 text-sm">
+                  {readinessChecks.map((check) => (
+                    <div key={check.key} className="grid grid-cols-[auto_1fr] gap-3 rounded-md border border-slate-100 p-3 dark:border-slate-800">
+                      <span className={`mt-1 h-2.5 w-2.5 rounded-full ${check.ready ? "bg-emerald-500" : "bg-amber-500"}`} />
+                      <span className="min-w-0">
+                        <span className="block font-medium">{check.label}</span>
+                        <span className="block truncate text-slate-500">{check.detail}</span>
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -933,6 +1602,11 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                   <p className="mt-1 text-sm text-slate-500">{room.members.join(", ")}</p>
                 </button>
               ))}
+              {!state.rooms.length && (
+                <div className="rounded-md border border-slate-200 bg-white p-4 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+                  Create a private support-room confession to open a selective room.
+                </div>
+              )}
             </div>
             {selectedRoom && (
               <div className="rounded-md border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
@@ -957,14 +1631,18 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                     onChange={(event) => setRoomDraft(event.target.value)}
                     placeholder="Reply privately"
                   />
-                  <Button onClick={() => sendRoomMessage(selectedRoom)} className="bg-slate-950 text-white">
+                  <Button
+                    onClick={() => sendRoomMessage(selectedRoom)}
+                    aria-label="Send private room reply"
+                    className="bg-slate-950 text-white"
+                  >
                     <Send className="h-4 w-4" />
                   </Button>
                 </div>
                 <div className="mt-4 rounded-md border border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
                   <p className="text-sm font-medium">On-chain room access</p>
                   <p className="mt-1 text-sm text-slate-500">
-                    Grant a therapist or trusted address permission to decrypt this post's encrypted identity and mood handles.
+                    Grant a therapist or trusted address permission to decrypt this post&apos;s encrypted identity and mood handles.
                   </p>
                   <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                     <Input
@@ -982,6 +1660,52 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                     </Button>
                   </div>
                 </div>
+                <div className="mt-4 rounded-md border border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                  <p className="text-sm font-medium">Membership and encrypted keys</p>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_160px_auto]">
+                    <Input
+                      value={memberAddress}
+                      onChange={(event) => setMemberAddress(event.target.value)}
+                      placeholder="wallet, email alias, or invite label"
+                    />
+                    <select
+                      value={memberRole}
+                      onChange={(event) => setMemberRole(event.target.value)}
+                      className="h-10 rounded-md border border-slate-200 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-900"
+                    >
+                      <option value="listener">Listener</option>
+                      <option value="therapist">Therapist</option>
+                      <option value="trusted">Trusted circle</option>
+                    </select>
+                    <Button onClick={addSelectedRoomMember} disabled={!memberAddress.trim()} className="bg-slate-950 text-white">
+                      <Users className="mr-2 h-4 w-4" />
+                      Add
+                    </Button>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {selectedRoom.members.map((member) => (
+                      <Badge key={member} variant="outline">
+                        {member} · {selectedRoom.memberRoles?.[member] || "listener"}
+                      </Badge>
+                    ))}
+                  </div>
+                  {!!selectedRoom.inviteLinks?.length && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="mt-3"
+                      onClick={() => navigator.clipboard.writeText(selectedRoom.inviteLinks?.at(-1) || "")}
+                    >
+                      <Copy className="mr-2 h-4 w-4" />
+                      Copy latest invite
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+            {!selectedRoom && (
+              <div className="rounded-md border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+                No support room is open yet. Publish with private support-room visibility, then grant access to trusted wallets.
               </div>
             )}
           </main>
@@ -990,19 +1714,31 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
         {view === "ai" && (
           <main className="mx-auto grid max-w-6xl gap-5 px-4 py-6 lg:grid-cols-[minmax(0,1fr)_300px]">
             <section className="rounded-md border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-center justify-between border-b border-slate-100 p-4 dark:border-slate-800">
+              <div className="flex flex-col gap-3 border-b border-slate-100 p-4 dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-3">
                   <span className="flex h-10 w-10 items-center justify-center rounded-md bg-slate-950 text-white dark:bg-white dark:text-slate-950">
                     <Bot className="h-5 w-5" />
                   </span>
                   <div>
                     <h1 className="font-semibold">AI Companion</h1>
-                    <p className="text-sm text-slate-500">{isAiThinking ? "Thinking..." : "Ready"}</p>
+                    <p className="text-sm text-slate-500">{aiStatusLabel}</p>
                   </div>
                 </div>
-                <Badge className={lastAiInsight?.safeMode ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"}>
-                  {lastAiInsight?.safeMode ? "Safe mode" : "Private chat"}
-                </Badge>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <Badge className={lastAiInsight?.safeMode ? "w-fit bg-rose-100 text-rose-800" : "w-fit bg-emerald-100 text-emerald-800"}>
+                    {lastAiInsight?.safeMode ? "Safe mode" : "Private chat"}
+                  </Badge>
+                  <select
+                    value={aiModel}
+                    onChange={(event) => setAiModel(event.target.value)}
+                    className="h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-sm dark:border-slate-700 dark:bg-slate-900 sm:w-auto"
+                  >
+                    <option value="auto">Auto model</option>
+                    <option value="gpt-4.1-mini">gpt-4.1-mini</option>
+                    <option value="gpt-4.1">gpt-4.1</option>
+                    <option value="gpt-4o-mini">gpt-4o-mini</option>
+                  </select>
+                </div>
               </div>
 
               <div className="max-h-[58vh] min-h-[420px] space-y-3 overflow-y-auto p-4">
@@ -1064,6 +1800,7 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                     placeholder="Talk privately"
                   />
                   <Button
+                    aria-label="Send AI message"
                     onClick={() => sendAiMessage()}
                     disabled={!aiDraft.trim() || isAiThinking}
                     className="bg-emerald-700 text-white hover:bg-emerald-800"
@@ -1081,6 +1818,8 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                   <VaultLine label="Mood" value={lastAiInsight?.moodSignal || "Waiting"} />
                   <VaultLine label="Risk" value={lastAiInsight ? `${lastAiInsight.moodScore}/100` : "Waiting"} />
                   <VaultLine label="Mode" value={lastAiInsight?.safeMode ? "Safe mode" : "Standard"} />
+                  <VaultLine label="Model" value={lastAiInsight?.model || aiModel} />
+                  <VaultLine label="Tokens today" value={(state.ai?.tokensToday || 0).toString()} />
                 </div>
               </div>
               <div className="rounded-md border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
@@ -1118,6 +1857,41 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                   <RefreshCw className="mr-2 h-4 w-4" />
                   Reset local vault
                 </Button>
+                <div className="mt-5 space-y-3 rounded-md border border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                  <p className="text-sm font-medium">Recovery backup</p>
+                  <Input
+                    value={vaultPassphrase}
+                    onChange={(event) => setVaultPassphrase(event.target.value)}
+                    placeholder="Backup passphrase"
+                    type="password"
+                  />
+                  <div className="flex gap-2">
+                    <Button onClick={generateVaultBackup} variant="outline" disabled={vaultPassphrase.trim().length < 8} className="flex-1">
+                      <Download className="mr-2 h-4 w-4" />
+                      Export
+                    </Button>
+                    <Button aria-label="Copy vault backup" onClick={copyVaultBackup} variant="outline" disabled={!vaultBackup}>
+                      <Copy className="h-4 w-4" />
+                    </Button>
+                  </div>
+                  <Textarea
+                    value={vaultBackup}
+                    onChange={(event) => setVaultBackup(event.target.value)}
+                    placeholder="Generated encrypted vault backup"
+                    className="min-h-20 text-xs"
+                  />
+                  <Textarea
+                    value={vaultImport}
+                    onChange={(event) => setVaultImport(event.target.value)}
+                    placeholder="Paste an encrypted TruthBox vault backup to restore"
+                    className="min-h-20 text-xs"
+                  />
+                  <Button onClick={restoreVaultBackup} disabled={!vaultImport.trim() || vaultPassphrase.trim().length < 8} variant="outline" className="w-full">
+                    <Upload className="mr-2 h-4 w-4" />
+                    Import backup
+                  </Button>
+                  {vaultMessage && <p className="text-xs text-slate-500">{vaultMessage}</p>}
+                </div>
               </div>
               <div className="rounded-md border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <h2 className="text-lg font-semibold">Self-destruct queue</h2>
@@ -1130,7 +1904,13 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
                       </div>
                       <div className="flex items-center gap-2">
                         <Badge variant="outline">{expiresLabel(post)}</Badge>
-                        <Button variant="ghost" size="icon" onClick={() => burnPost(post)} className="text-rose-600 hover:bg-rose-50">
+                        <Button
+                          aria-label={`Burn ${post.alias} post`}
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => burnPost(post)}
+                          className="text-rose-600 hover:bg-rose-50"
+                        >
                           <Trash2 className="h-4 w-4" />
                         </Button>
                       </div>
@@ -1148,10 +1928,42 @@ export default function TruthBoxApp({ view = "home" }: { view?: TruthBoxView }) 
             <div className="rounded-md border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <h2 className="text-lg font-semibold">Configuration</h2>
               <div className="mt-4 space-y-3 text-sm">
-                <VaultLine label="Network" value={TRUTHBOX_CHAIN_NAME} />
-                <VaultLine label="Contract" value={TRUTHBOX_CONTRACT_ADDRESS ? shortAddress(TRUTHBOX_CONTRACT_ADDRESS) : "Not configured"} />
+                <VaultLine label="Network" value={readiness?.chain.network || TRUTHBOX_CHAIN_NAME} />
+                <VaultLine
+                  label="Contract"
+                  value={
+                    readiness?.chain.contractAddress
+                      ? shortAddress(readiness.chain.contractAddress)
+                      : TRUTHBOX_CONTRACT_ADDRESS
+                        ? shortAddress(TRUTHBOX_CONTRACT_ADDRESS)
+                        : "Not configured"
+                  }
+                />
                 <VaultLine label="Wallet" value={shortAddress(chain.account)} />
-                <VaultLine label="AI" value="Enabled" />
+                <VaultLine label="AI" value={aiModel === "auto" ? "Auto" : aiModel} />
+                <VaultLine label="Indexed posts" value={feedTotal.toString()} />
+                <VaultLine
+                  label="Storage"
+                  value={
+                    readiness
+                      ? `${readiness.storage.provider}${readiness.storage.durable ? " durable" : " needs durable env"}`
+                      : storageMessage || "Checking provider"
+                  }
+                />
+              </div>
+              <h2 className="mt-6 text-lg font-semibold">Production monitor</h2>
+              <div className="mt-4 grid gap-2 text-sm">
+                {readinessChecks.map((check) => (
+                  <div key={check.key} className="flex items-center justify-between gap-3 rounded-md bg-slate-50 px-3 py-2 dark:bg-slate-950">
+                    <span className="min-w-0">
+                      <span className="block font-medium">{check.label}</span>
+                      <span className="block truncate text-xs text-slate-500">{check.detail}</span>
+                    </span>
+                    <Badge className={check.ready ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}>
+                      {check.ready ? "Ready" : "Needs env"}
+                    </Badge>
+                  </div>
+                ))}
               </div>
             </div>
           </main>
@@ -1215,6 +2027,9 @@ function PostCard({
   onRelate,
   onRecordView,
   onBurn,
+  onReport,
+  onMute,
+  onBlock,
   onCommentDraft,
   onAddComment,
 }: {
@@ -1226,6 +2041,9 @@ function PostCard({
   onRelate: () => void
   onRecordView: () => void
   onBurn: () => void
+  onReport: () => void
+  onMute: () => void
+  onBlock: () => void
   onCommentDraft: (value: string) => void
   onAddComment: () => void
 }) {
@@ -1243,6 +2061,7 @@ function PostCard({
             <Badge variant="outline">{post.category}</Badge>
             <Badge className="bg-slate-100 text-slate-700 hover:bg-slate-100">{visibilityCopy[post.visibility]}</Badge>
             {post.status === "on-chain" && <Badge className="bg-emerald-100 text-emerald-800">on-chain</Badge>}
+            {!!post.reports && <Badge className="bg-rose-100 text-rose-800">{post.reports} reports</Badge>}
           </div>
           <p className="mt-1 text-sm text-slate-500">
             {timeAgo(post.createdAt)} · {expiresLabel(post)}
@@ -1267,11 +2086,11 @@ function PostCard({
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onClick={(event) => { event.stopPropagation(); onSupport() }}>
           <HeartHandshake className="mr-2 h-4 w-4" />
-          Support {post.support}
+          {post.supportedByViewer ? "Supported" : "Support"} {post.support}
         </Button>
         <Button variant="outline" size="sm" onClick={(event) => { event.stopPropagation(); onRelate() }}>
           <Flame className="mr-2 h-4 w-4" />
-          Relate {post.relates}
+          {post.relatedByViewer ? "Related" : "Relate"} {post.relates}
         </Button>
         <Button
           variant="outline"
@@ -1280,14 +2099,48 @@ function PostCard({
             event.stopPropagation()
             onRecordView()
           }}
-          disabled={!post.onChainId}
+          disabled={!post.onChainId || Boolean(post.viewedByViewer)}
         >
           <Radio className="mr-2 h-4 w-4" />
-          View {post.views}
+          {post.viewedByViewer ? "Viewed" : "View"} {post.views}
         </Button>
         <Button variant="outline" size="sm" onClick={(event) => { event.stopPropagation(); onBurn() }} className="border-rose-200 text-rose-700 hover:bg-rose-50">
           <Trash2 className="mr-2 h-4 w-4" />
           Burn
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={(event) => {
+            event.stopPropagation()
+            onReport()
+          }}
+          className="border-amber-200 text-amber-700 hover:bg-amber-50"
+        >
+          <Flag className="mr-2 h-4 w-4" />
+          {post.reported ? "Reported" : "Report"}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={(event) => {
+            event.stopPropagation()
+            onMute()
+          }}
+        >
+          <EyeOff className="mr-2 h-4 w-4" />
+          Mute
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={(event) => {
+            event.stopPropagation()
+            onBlock()
+          }}
+        >
+          <Ban className="mr-2 h-4 w-4" />
+          Block
         </Button>
       </div>
 
@@ -1306,7 +2159,7 @@ function PostCard({
             onChange={(event) => onCommentDraft(event.target.value)}
             placeholder="Reply anonymously"
           />
-          <Button onClick={onAddComment} variant="outline">
+          <Button aria-label={`Send reply to ${post.alias}`} onClick={onAddComment} variant="outline">
             <Send className="h-4 w-4" />
           </Button>
         </div>
@@ -1324,12 +2177,36 @@ function SectionHeading({ title, subtitle }: { title: string; subtitle: string }
   )
 }
 
-function Metric({ label, value, icon: Icon }: { label: string; value: string; icon: typeof ShieldCheck }) {
+function Metric({
+  label,
+  value,
+  icon: Icon,
+  detail,
+  tone = "emerald",
+}: {
+  label: string
+  value: string
+  icon: typeof ShieldCheck
+  detail?: string
+  tone?: "slate" | "emerald" | "cyan" | "violet"
+}) {
+  const toneClass = {
+    slate: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200",
+    emerald: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+    cyan: "bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-200",
+    violet: "bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-200",
+  }[tone]
+
   return (
     <div className="rounded-md border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-      <Icon className="h-5 w-5 text-emerald-700" />
-      <p className="mt-4 text-3xl font-semibold">{value}</p>
-      <p className="mt-1 text-sm text-slate-500">{label}</p>
+      <div className={`flex h-9 w-9 items-center justify-center rounded-md ${toneClass}`}>
+        <Icon className="h-5 w-5" />
+      </div>
+      <p className="mt-4 text-3xl font-semibold tracking-tight">{value}</p>
+      <div className="mt-1 flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-slate-500">{label}</span>
+        {detail && <span className="text-xs font-medium text-slate-400">{detail}</span>}
+      </div>
     </div>
   )
 }

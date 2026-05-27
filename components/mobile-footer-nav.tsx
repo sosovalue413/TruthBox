@@ -8,7 +8,7 @@ import { Home, Search, Bell, User, MessageCircle } from "lucide-react"
 
 export default function MobileFooterNav() {
   const pathname = usePathname()
-  const [notificationCount, setNotificationCount] = useState(3)
+  const notificationCount = 3
   const [isScrollingUp, setIsScrollingUp] = useState(true)
   const [lastScrollY, setLastScrollY] = useState(0)
 

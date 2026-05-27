@@ -7,19 +7,21 @@ import { privateKeyToAccount } from "viem/accounts"
 import { sepolia } from "viem/chains"
 
 const abi = parseAbi([
-  "function createPost(string payloadURI,string preview,bytes32 contentHash,(uint256 ctHash,uint8 securityZone,uint8 utype,bytes signature) anonCode,(uint256 ctHash,uint8 securityZone,uint8 utype,bytes signature) moodScore,uint8 visibility,uint64 expiresAt,uint32 maxViews) returns (uint256 postId)",
+  "function createPost(string payloadURI,string preview,string category,bytes32 contentHash,(uint256 ctHash,uint8 securityZone,uint8 utype,bytes signature) anonCode,(uint256 ctHash,uint8 securityZone,uint8 utype,bytes signature) moodScore,uint8 visibility,uint64 expiresAt,uint32 maxViews) returns (uint256 postId)",
   "function supportPost(uint256 postId)",
   "function relateToPost(uint256 postId)",
   "function recordView(uint256 postId)",
   "function addEncryptedComment(uint256 postId,string encryptedComment,bytes32 commentHash) returns (uint256 commentId)",
   "function grantSupportAccess(uint256 postId,address supporter)",
-  "function getPost(uint256 postId) view returns (string payloadURI,string preview,bytes32 contentHash,uint8 visibility,uint64 createdAt,uint64 expiresAt,uint32 maxViews,uint32 views,uint32 support,uint32 relates,bool destroyed,bytes32 anonHandle,bytes32 moodHandle)",
-  "event PostCreated(uint256 indexed postId,address indexed owner,bytes32 indexed contentHash,uint8 visibility)",
+  "function reportPost(uint256 postId,string reasonURI)",
+  "function getPost(uint256 postId) view returns (string payloadURI,string preview,string category,bytes32 contentHash,uint8 visibility,uint64 createdAt,uint64 expiresAt,uint32 maxViews,uint32 views,uint32 support,uint32 relates,bool destroyed,bytes32 anonHandle,bytes32 moodHandle)",
+  "event PostCreated(uint256 indexed postId,address indexed owner,bytes32 indexed contentHash,uint8 visibility,string category)",
   "event PostSupported(uint256 indexed postId,uint32 support)",
   "event PostRelated(uint256 indexed postId,uint32 relates)",
   "event PostViewed(uint256 indexed postId,uint32 views)",
   "event CommentAdded(uint256 indexed postId,uint256 indexed commentId,bytes32 contentHash)",
   "event SupportAccessGranted(uint256 indexed postId,address indexed supporter)",
+  "event PostReported(uint256 indexed postId,address indexed reporter,uint32 reports,string reasonURI)",
 ])
 
 async function main() {
@@ -28,7 +30,7 @@ async function main() {
     : `0x${process.env.PRIVATE_KEY || ""}`
   const contractAddress = (process.env.TRUTHBOX_CONTRACT ||
     process.env.NEXT_PUBLIC_TRUTHBOX_CONTRACT ||
-    "0xE355878B2012eAB766164434a1F77fa7c01A86b7") as `0x${string}`
+    "0xC450Fa383fAD02647F8Ca41873b8864fb09e3B49") as `0x${string}`
   const rpcUrl = process.env.SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com"
 
   if (privateKey.length !== 66) {
@@ -39,6 +41,21 @@ async function main() {
   const publicClient = createPublicClient({ chain: sepolia, transport: http(rpcUrl) })
   const walletClient = createWalletClient({ account, chain: sepolia, transport: http(rpcUrl) })
   const cofheClient = createCofheClient(createCofheConfig({ supportedChains: [chains.sepolia] }))
+  let nextNonce = await publicClient.getTransactionCount({ address: account.address, blockTag: "pending" })
+
+  async function writeTruthBox(functionName: string, args: readonly unknown[]) {
+    const hash = await walletClient.writeContract({
+      address: contractAddress,
+      abi,
+      functionName,
+      args,
+      nonce: nextNonce,
+    } as never)
+    nextNonce += 1
+    await publicClient.waitForTransactionReceipt({ hash })
+
+    return hash
+  }
 
   await cofheClient.connect(publicClient, walletClient)
   const [anonCode, moodScore] = await cofheClient
@@ -52,7 +69,8 @@ async function main() {
     functionName: "createPost",
     args: [
       "ipfs://truthbox-smoke-encrypted-payload",
-      "TruthBox Sepolia smoke confession",
+      "TruthBox public smoke confession",
+      "Mental Health",
       contentHash,
       anonCode,
       moodScore,
@@ -60,50 +78,28 @@ async function main() {
       0n,
       3,
     ],
-  })
+    nonce: nextNonce,
+  } as never)
+  nextNonce += 1
   const createReceipt = await publicClient.waitForTransactionReceipt({ hash: createHash })
   const [created] = parseEventLogs({ abi, eventName: "PostCreated", logs: createReceipt.logs })
   const postId = created.args.postId
 
-  const supportHash = await walletClient.writeContract({
-    address: contractAddress,
-    abi,
-    functionName: "supportPost",
-    args: [postId],
-  })
-  await publicClient.waitForTransactionReceipt({ hash: supportHash })
+  const supportHash = await writeTruthBox("supportPost", [postId])
 
-  const relateHash = await walletClient.writeContract({
-    address: contractAddress,
-    abi,
-    functionName: "relateToPost",
-    args: [postId],
-  })
-  await publicClient.waitForTransactionReceipt({ hash: relateHash })
+  const relateHash = await writeTruthBox("relateToPost", [postId])
 
-  const commentHash = await walletClient.writeContract({
-    address: contractAddress,
-    abi,
-    functionName: "addEncryptedComment",
-    args: [postId, "ipfs://truthbox-smoke-encrypted-comment", keccak256(toBytes("truthbox-smoke-comment"))],
-  })
-  await publicClient.waitForTransactionReceipt({ hash: commentHash })
+  const commentHash = await writeTruthBox("addEncryptedComment", [
+    postId,
+    "ipfs://truthbox-smoke-encrypted-comment",
+    keccak256(toBytes("truthbox-smoke-comment")),
+  ])
 
-  const viewHash = await walletClient.writeContract({
-    address: contractAddress,
-    abi,
-    functionName: "recordView",
-    args: [postId],
-  })
-  await publicClient.waitForTransactionReceipt({ hash: viewHash })
+  const viewHash = await writeTruthBox("recordView", [postId])
 
-  const grantHash = await walletClient.writeContract({
-    address: contractAddress,
-    abi,
-    functionName: "grantSupportAccess",
-    args: [postId, account.address],
-  })
-  await publicClient.waitForTransactionReceipt({ hash: grantHash })
+  const grantHash = await writeTruthBox("grantSupportAccess", [postId, account.address])
+
+  const reportHash = await writeTruthBox("reportPost", [postId, "ipfs://truthbox-smoke-report"])
 
   const post = await publicClient.readContract({
     address: contractAddress,
@@ -121,7 +117,8 @@ async function main() {
   console.log("commentTx", commentHash)
   console.log("viewTx", viewHash)
   console.log("grantTx", grantHash)
-  console.log("views/support/relates", post[7], post[8], post[9])
+  console.log("reportTx", reportHash)
+  console.log("views/support/relates", post[8], post[9], post[10])
 }
 
 main().catch((error) => {

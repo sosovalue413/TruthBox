@@ -16,8 +16,14 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files
-.env*
+# env / credentials
+.env
+.env.*
+.env*.local
+.env.production
+.env.development
+.env.test
+.env.vercel
 
 # vercel
 .vercel
@@ -26,3 +32,8 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 .vercel
+
+# local generated output
+.truthbox-storage/
+test-results/
+playwright-report/

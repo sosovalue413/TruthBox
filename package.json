@@ -4,9 +4,13 @@
   "private": true,
   "scripts": {
     "build": "next build",
+    "api:smoke": "tsx scripts/smoke-api.ts",
+    "check": "corepack pnpm lint && corepack pnpm typecheck && corepack pnpm chain:test && corepack pnpm build",
     "dev": "next dev",
+    "e2e": "playwright test",
     "lint": "eslint .",
     "start": "next start",
+    "typecheck": "tsc --noEmit",
     "chain:compile": "hardhat compile",
     "chain:test": "hardhat test",
     "chain:deploy:sepolia": "hardhat run scripts/deploy.ts --network eth-sepolia",
@@ -15,7 +19,6 @@
     "chain:smoke:sepolia": "tsx scripts/smoke-sepolia.ts"
   },
   "dependencies": {
-    "@cofhe/sdk": "0.5.1",
     "@fhenixprotocol/cofhe-contracts": "0.1.3",
     "@hookform/resolvers": "^3.10.0",
     "@openzeppelin/contracts": "^5.6.1",
@@ -72,18 +75,29 @@
     "zod": "3.25.76"
   },
   "devDependencies": {
-    "@cofhe/hardhat-plugin": "0.5.1",
-    "@cofhe/mock-contracts": "0.5.1",
+    "@cofhe/hardhat-plugin": "0.5.2",
+    "@cofhe/mock-contracts": "0.5.2",
+    "@cofhe/sdk": "0.5.2",
+    "@eslint/eslintrc": "^3.3.3",
     "@nomicfoundation/hardhat-toolbox": "^6.1.0",
+    "@playwright/test": "^1.60.0",
     "@types/chai": "^4.3.20",
     "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "chai": "^4.5.0",
+    "eslint": "^9.39.1",
+    "eslint-config-next": "15.5.18",
     "hardhat": "^2.28.0",
     "postcss": "^8.5",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.21.0",
     "typescript": "^5"
+  },
+  "pnpm": {
+    "overrides": {
+      "postcss": "^8.5.14",
+      "ws": "^8.20.1"
+    }
   }
 }

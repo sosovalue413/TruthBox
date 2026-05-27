@@ -8,6 +8,11 @@ import {
   truthBoxAbi,
   type TruthBoxPost,
 } from "@/lib/truthbox"
+import {
+  selectTruthBoxChain,
+  truthBoxArbitrumSepolia,
+  truthBoxBaseSepolia,
+} from "@/lib/truthbox-networks"
 
 type ChainConnection = {
   account: `0x${string}`
@@ -24,8 +29,10 @@ type TruthBoxEventName =
   | "PostDestroyed"
   | "CommentAdded"
   | "SupportAccessGranted"
+  | "PostReported"
 
 type ChainPostResult = readonly [
+  string,
   string,
   string,
   `0x${string}`,
@@ -41,7 +48,40 @@ type ChainPostResult = readonly [
   `0x${string}`,
 ]
 
+type ChainCommentResult = readonly [string, `0x${string}`, `0x${string}`, number | bigint]
+
 type TruthBoxParsedEvent = { args: Record<string, unknown> }
+
+export type TruthBoxIndexResult = {
+  posts: TruthBoxPost[]
+  total: number
+  nextCursor: string | null
+}
+
+const MAX_INDEX_COMMENTS = 20
+const MAX_PREVIEW_BYTES = 280
+const CHAIN_CONTENT_PLACEHOLDER = "Encrypted confession stored on-chain. Open your vault or support room for the private text."
+const textEncoder = new TextEncoder()
+
+function truncateUtf8Bytes(value: string, maxBytes: number) {
+  const bytes = textEncoder.encode(value)
+  if (bytes.length <= maxBytes) return value
+
+  let output = ""
+  let used = 0
+  for (const char of value) {
+    const size = textEncoder.encode(char).length
+    if (used + size > maxBytes) break
+    output += char
+    used += size
+  }
+
+  return output
+}
+
+function previewForChain(post: TruthBoxPost) {
+  return post.visibility === "public" ? truncateUtf8Bytes(post.content.trim(), MAX_PREVIEW_BYTES) : ""
+}
 
 type BrowserEthereum = {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>
@@ -54,10 +94,6 @@ function assertBrowserWallet() {
   }
 
   return ethereum as BrowserEthereum
-}
-
-function selectTruthBoxChain(sepolia: Chain, arbitrumSepolia: Chain, baseSepolia: Chain) {
-  return TRUTHBOX_CHAIN_ID === arbitrumSepolia.id ? arbitrumSepolia : TRUTHBOX_CHAIN_ID === baseSepolia.id ? baseSepolia : sepolia
 }
 
 function toHexChainId(chainId: number) {
@@ -116,12 +152,9 @@ async function ensureTruthBoxNetwork(ethereum: BrowserEthereum, chain: Chain) {
 
 export async function connectTruthBoxWallet(): Promise<ChainConnection> {
   const ethereum = assertBrowserWallet()
-  const [{ createWalletClient, custom }, { sepolia, arbitrumSepolia, baseSepolia }] = await Promise.all([
-    import("viem"),
-    import("viem/chains"),
-  ])
+  const { createWalletClient, custom } = await import("viem")
 
-  const chain = selectTruthBoxChain(sepolia, arbitrumSepolia, baseSepolia)
+  const chain = selectTruthBoxChain(TRUTHBOX_CHAIN_ID)
   await ensureTruthBoxNetwork(ethereum, chain)
   const walletClient = createWalletClient({ chain, transport: custom(ethereum) })
   const [account] = await walletClient.requestAddresses()
@@ -141,9 +174,8 @@ async function createTruthBoxClients() {
   }
 
   const ethereum = assertBrowserWallet()
-  const [{ createPublicClient, createWalletClient, custom, http, parseEventLogs }, { sepolia, arbitrumSepolia, baseSepolia }] =
-    await Promise.all([import("viem"), import("viem/chains")])
-  const chain = selectTruthBoxChain(sepolia, arbitrumSepolia, baseSepolia)
+  const { createPublicClient, createWalletClient, custom, http, parseEventLogs } = await import("viem")
+  const chain = selectTruthBoxChain(TRUTHBOX_CHAIN_ID)
   await ensureTruthBoxNetwork(ethereum, chain)
   const publicClient = createPublicClient({ chain, transport: http() })
   const walletClient = createWalletClient({ chain, transport: custom(ethereum) })
@@ -153,11 +185,8 @@ async function createTruthBoxClients() {
 }
 
 async function createTruthBoxPublicClient() {
-  const [{ createPublicClient, http }, { sepolia, arbitrumSepolia, baseSepolia }] = await Promise.all([
-    import("viem"),
-    import("viem/chains"),
-  ])
-  const chain = selectTruthBoxChain(sepolia, arbitrumSepolia, baseSepolia)
+  const { createPublicClient, http } = await import("viem")
+  const chain = selectTruthBoxChain(TRUTHBOX_CHAIN_ID)
 
   return createPublicClient({ chain, transport: http() })
 }
@@ -193,21 +222,19 @@ export async function publishTruthBoxPost(post: TruthBoxPost, anonCode: number) 
 
   const [
     { createCofheConfig, createCofheClient },
-    { sepolia, arbitrumSepolia, baseSepolia },
     { chains },
     { Encryptable },
   ] = await Promise.all([
     import("@cofhe/sdk/web"),
-    import("viem/chains"),
     import("@cofhe/sdk/chains"),
     import("@cofhe/sdk"),
   ])
 
-  const chain = selectTruthBoxChain(sepolia, arbitrumSepolia, baseSepolia)
+  const chain = selectTruthBoxChain(TRUTHBOX_CHAIN_ID)
   const supportedChain =
-    TRUTHBOX_CHAIN_ID === arbitrumSepolia.id
+    TRUTHBOX_CHAIN_ID === truthBoxArbitrumSepolia.id
       ? chains.arbSepolia
-      : TRUTHBOX_CHAIN_ID === baseSepolia.id
+      : TRUTHBOX_CHAIN_ID === truthBoxBaseSepolia.id
         ? chains.baseSepolia
         : chains.sepolia
 
@@ -232,7 +259,8 @@ export async function publishTruthBoxPost(post: TruthBoxPost, anonCode: number) 
     chain,
     args: [
       post.encryptedPayload,
-      post.content.slice(0, 140),
+      previewForChain(post),
+      post.category,
       post.encryptedHash as `0x${string}`,
       encryptedAlias,
       encryptedMood,
@@ -257,7 +285,63 @@ export async function publishTruthBoxPost(post: TruthBoxPost, anonCode: number) 
   }
 }
 
-export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxPost[]> {
+async function readOptional<T>(reader: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await reader()
+  } catch {
+    return fallback
+  }
+}
+
+async function fetchTruthBoxCommentsFromChain(
+  publicClient: Awaited<ReturnType<typeof createTruthBoxPublicClient>>,
+  address: `0x${string}`,
+  postId: bigint,
+) {
+  const commentTotal = await readOptional(
+    () =>
+      publicClient.readContract({
+        address,
+        abi: truthBoxAbi,
+        functionName: "commentCount",
+        args: [postId],
+      } as never) as Promise<bigint>,
+    0n,
+  )
+  const total = Number(commentTotal)
+  const start = Math.max(0, total - MAX_INDEX_COMMENTS)
+  const ids = Array.from({ length: total - start }, (_, index) => BigInt(start + index))
+  const comments = await Promise.all(
+    ids.map(async (commentId) => {
+      const result = await readOptional(
+        () =>
+          publicClient.readContract({
+            address,
+            abi: truthBoxAbi,
+            functionName: "getComment",
+            args: [postId, commentId],
+          } as never) as Promise<ChainCommentResult>,
+        null,
+      )
+      if (!result) return null
+      const [payloadURI, contentHash, author, createdAt] = result
+
+      return {
+        id: commentId.toString(),
+        alias: `ChainReply #${commentId.toString()}`,
+        author,
+        content: `Encrypted reply anchored on-chain (${payloadURI.slice(0, 42)})`,
+        encryptedPayload: payloadURI,
+        contentHash,
+        createdAt: new Date(Number(createdAt) * 1000).toISOString(),
+      }
+    }),
+  )
+
+  return comments.filter((comment): comment is NonNullable<(typeof comments)[number]> => Boolean(comment))
+}
+
+async function fetchTruthBoxPostsDirect(limit = 30, viewer?: `0x${string}`): Promise<TruthBoxPost[]> {
   if (!TRUTHBOX_CONTRACT_ADDRESS) return []
 
   const address = TRUTHBOX_CONTRACT_ADDRESS as `0x${string}`
@@ -284,7 +368,8 @@ export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxP
 
         const [
           payloadURI,
-          preview,
+          _preview,
+          postCategory,
           contentHash,
           visibility,
           createdAt,
@@ -294,23 +379,63 @@ export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxP
           support,
           relates,
           destroyed,
-          anonHandle,
         ] = result
 
         if (destroyed) return null
+
+        const owner = await readOptional(
+          () =>
+            publicClient.readContract({
+              address,
+              abi: truthBoxAbi,
+              functionName: "ownerOf",
+              args: [id],
+            } as never) as Promise<`0x${string}`>,
+          undefined as `0x${string}` | undefined,
+        )
+        const reports = await readOptional(
+          () =>
+            publicClient.readContract({
+              address,
+              abi: truthBoxAbi,
+              functionName: "reportCount",
+              args: [id],
+            } as never) as Promise<number>,
+          0,
+        )
+        const comments = await fetchTruthBoxCommentsFromChain(publicClient, address, id)
 
         const visibilityCode = Number(visibility)
         const createdAtSeconds = Number(createdAt)
         const expiresAtSeconds = Number(expiresAt)
         const onChainId = id.toString()
+        const supportAccess = viewer
+          ? await readOptional(
+              () =>
+                publicClient.readContract({
+                  address,
+                  abi: truthBoxAbi,
+                  functionName: "hasSupportAccess",
+                  args: [id, viewer],
+                } as never) as Promise<boolean>,
+              false,
+            )
+          : false
+        const canReadPrivate =
+          visibilityCode === 0 ||
+          Boolean(viewer && owner?.toLowerCase() === viewer.toLowerCase()) ||
+          Boolean(visibilityCode === 1 && supportAccess)
+
+        if (!canReadPrivate) return null
 
         const post: TruthBoxPost = {
           id: `chain-${onChainId}`,
-          alias: `${anonHandle.slice(0, 8)}...${anonHandle.slice(-4)}`,
-          content: preview || "Encrypted confession stored on-chain.",
+          alias: `ChainAnon #${onChainId}`,
+          owner,
+          content: visibilityCode === 0 && _preview ? _preview : CHAIN_CONTENT_PLACEHOLDER,
           encryptedPayload: payloadURI,
           encryptedHash: contentHash,
-          category: "On-chain Feed",
+          category: postCategory || "On-chain Feed",
           visibility: visibilityCode === 1 ? "group" : visibilityCode === 2 ? "ai-only" : "public",
           createdAt: new Date((createdAtSeconds || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
           expiresAt: expiresAtSeconds ? new Date(expiresAtSeconds * 1000).toISOString() : undefined,
@@ -322,8 +447,16 @@ export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxP
           moodSignal: "neutral",
           aiInsight: "This post was loaded from the deployed TruthBox contract.",
           safeMode: false,
-          comments: [],
+          comments,
           onChainId,
+          reports: Number(reports),
+          storageProvider: payloadURI.startsWith("ipfs://")
+            ? "ipfs"
+            : payloadURI.includes("cloudinary.com")
+              ? "cloudinary"
+              : payloadURI.startsWith("truthbox-local://") || payloadURI.startsWith("/api/storage/encrypted-payload")
+                ? "local-fallback"
+                : "chain-uri",
           status: "on-chain",
         }
 
@@ -335,6 +468,61 @@ export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxP
   )
 
   return posts.filter((post): post is TruthBoxPost => Boolean(post))
+}
+
+export async function fetchTruthBoxIndex({
+  limit = 30,
+  cursor,
+  query,
+  category,
+  viewer,
+}: {
+  limit?: number
+  cursor?: string | null
+  query?: string
+  category?: string
+  viewer?: `0x${string}`
+} = {}): Promise<TruthBoxIndexResult> {
+  if (!TRUTHBOX_CONTRACT_ADDRESS) return { posts: [], total: 0, nextCursor: null }
+
+  const params = new URLSearchParams()
+  params.set("limit", String(limit))
+  if (cursor) params.set("cursor", cursor)
+  if (query?.trim()) params.set("query", query.trim())
+  if (category?.trim()) params.set("category", category.trim())
+  if (viewer) params.set("viewer", viewer)
+
+  try {
+    const response = await fetch(`/api/chain/index?${params.toString()}`, { cache: "no-store" })
+    const result = (await response.json()) as TruthBoxIndexResult & { error?: string }
+    if (!response.ok) throw new Error(result.error || "TruthBox index failed")
+
+    return {
+      posts: result.posts || [],
+      total: Number(result.total || 0),
+      nextCursor: result.nextCursor || null,
+    }
+  } catch {
+    const posts = await fetchTruthBoxPostsDirect(limit, viewer)
+    const normalizedQuery = query?.trim().toLowerCase()
+    const filtered = posts.filter((post) => {
+      const categoryMatch = !category || category === "Trending Confessions" || post.category === category
+      const queryMatch =
+        !normalizedQuery ||
+        post.content.toLowerCase().includes(normalizedQuery) ||
+        post.alias.toLowerCase().includes(normalizedQuery) ||
+        post.category.toLowerCase().includes(normalizedQuery) ||
+        post.encryptedHash.toLowerCase().includes(normalizedQuery)
+
+      return categoryMatch && queryMatch
+    })
+
+    return { posts: filtered, total: filtered.length, nextCursor: null }
+  }
+}
+
+export async function fetchTruthBoxPostsFromChain(limit = 30): Promise<TruthBoxPost[]> {
+  return (await fetchTruthBoxIndex({ limit })).posts
 }
 
 export async function supportTruthBoxPost(onChainId: string) {
@@ -371,4 +559,9 @@ export async function commentTruthBoxPost(onChainId: string, encryptedComment: s
 export async function grantTruthBoxSupportAccess(onChainId: string, supporter: `0x${string}`) {
   const { hash } = await writeTruthBox("grantSupportAccess", [BigInt(onChainId), supporter], "SupportAccessGranted")
   return { hash }
+}
+
+export async function reportTruthBoxPost(onChainId: string, reasonURI: string) {
+  const { events, hash } = await writeTruthBox("reportPost", [BigInt(onChainId), reasonURI], "PostReported")
+  return { hash, reports: events[0]?.args.reports as bigint | number | undefined }
 }
